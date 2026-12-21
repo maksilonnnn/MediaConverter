@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "ffmpeg_version": "9.1-essentials_build-www.gyan.dev",
+  "version_major_minor": "9.1",
+  "build_date": "2026-11-20",
+  "source_url": "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+  "source_commit": "https://github.com/FFmpeg/FFmpeg/commit/74e4393595",
+  "license": "GPL-3.0-or-later",
+  "archive": {
+    "name": "ffmpeg-release-essentials.zip",
+    "sha256": "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+    "size": 119467219
+  },
+  "files": {
+    "ffmpeg.exe": {
+      "sha256": "ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07",
+      "size": 110590976
+    },
+    "ffprobe.exe": {
+      "sha256": "df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08",
+      "size": 110374912
+    }
+  },
+  "required": {
+    "encoders": [
+      "libx264",
+      "libvpx-vp9",
+      "mpeg4",
+      "aac",
+      "libmp3lame",
+      "libopus",
+      "libvorbis",
+      "flac",
+      "pcm_s16le",
+      "mjpeg",
+      "png",
+      "libwebp",
+      "bmp",
+      "gif"
+    ],
+    "muxers": [
+      "mp4",
+      "matroska",
+      "webm",
+      "avi",
+      "gif",
+      "mp3",
+      "wav",
+      "flac",
+      "ipod",
+      "ogg",
+      "image2",
+      "webp",
+      "srt"
+    ],
+    "filters": [
+      "palettegen",
+      "paletteuse",
+      "scale",
+      "fps",
+      "overlay",
+      "pad",
+      "format",
+      "split",
+      "transpose",
+      "hflip",
+      "vflip"
+    ],
+    "configuration": [
+      "--enable-gpl",
+      "--enable-libx264",
+      "--enable-libvpx",
+      "--enable-libmp3lame",
+      "--enable-libopus",
+      "--enable-libvorbis",
+      "--enable-libwebp"
+    ]
+  }
+}

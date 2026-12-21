@@ -1,0 +1,12 @@
+/target/
+/vendor/ffmpeg/
+/dist/
+/installer/Output/
+*.pdb
+*.log
+.DS_Store
+/app/
+/_cargo/
+/assets/fonts/
+*.dll.a
+*.d

@@ -1,0 +1,37 @@
+[package]
+name = "mc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "MediaConverter application (CLI, conversion scenario, maintenance, logging)"
+
+[[bin]]
+name = "MediaConverter"
+path = "src/main.rs"
+
+[dependencies]
+mc-core.workspace = true
+mc-win.workspace = true
+mc-ui.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+assert_cmd.workspace = true

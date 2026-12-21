@@ -1,0 +1,19 @@
+[package]
+name = "mc-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "MediaConverter Explorer context menu COM handler (IExplorerCommand, plan B)"
+
+[lib]
+name = "MediaConverterShell"
+crate-type = ["cdylib"]
+
+[dependencies]
+mc-core.workspace = true
+mc-win.workspace = true
+windows-core.workspace = true
+windows.workspace = true
+log.workspace = true

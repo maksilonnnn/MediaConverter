@@ -1,0 +1,19 @@
+[package]
+name = "mc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "MediaConverter core library: formats, probing, planning, FFmpeg args, naming, subtitles, progress, engine, queue"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+log.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
