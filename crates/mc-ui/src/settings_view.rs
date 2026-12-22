@@ -465,7 +465,6 @@ pub fn preview_duration(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_core::probe::MediaInfo;
     use std::sync::Mutex;
 
     fn make_init(lang: Lang, targets: Vec<TargetFormat>, tracks: Vec<TrackChoiceInfo>) -> (SettingsInit, Arc<Mutex<Vec<ConversionOptions>>>) {
@@ -572,12 +571,6 @@ mod tests {
         state.target = TargetFormat::Mkv;
         state.refresh_preview();
         assert_eq!(seen.lock().unwrap().len(), 2);
-        let _ = MediaInfo {
-            format_name: String::new(),
-            duration_ms: None,
-            streams: vec![],
-            chapters: vec![],
-        };
     }
 
     #[test]

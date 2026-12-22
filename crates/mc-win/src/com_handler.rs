@@ -135,13 +135,15 @@ impl ExplorerCommand {
         }
     }
 
-    fn title(&self) -> Option<String> {
+    fn title(&self) -> String {
         let lang = system_lang();
         match self.kind {
-            CommandKind::Root => Some(tr(lang, "menu.convert").to_string()),
-            CommandKind::Fast(t) => Some(t.display_name().to_string()),
-            CommandKind::Settings => Some(tr(lang, "menu.settings").to_string()),
-            CommandKind::Separator => None,
+            CommandKind::Root => tr(lang, "menu.convert").to_string(),
+            CommandKind::Fast(t) => t.display_name().to_string(),
+            CommandKind::Settings => tr(lang, "menu.settings").to_string(),
+            // Separators have no visible title, but GetTitle still returns a
+            // valid (empty) COM-allocated string rather than a null pointer.
+            CommandKind::Separator => String::new(),
         }
     }
 
@@ -187,10 +189,7 @@ impl ExplorerCommand {
 
 impl IExplorerCommand_Impl for ExplorerCommand_Impl {
     fn GetTitle(&self, _psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
-        match self.title() {
-            Some(s) => allocate_pwstr(&s),
-            None => Ok(PWSTR(std::ptr::null_mut())),
-        }
+        allocate_pwstr(&self.title())
     }
 
     fn GetIcon(&self, _psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
@@ -291,7 +290,10 @@ impl IEnumExplorerCommand_Impl for SubCommandEnum_Impl {
                 };
                 let cmd: IExplorerCommand =
                     ExplorerCommand::new(kind, self.exe_path.clone()).into();
-                *puicommand.add(i) = Some(cmd);
+                // The caller owns this output slot and its previous contents are
+                // uninitialized memory: write the new interface pointer without
+                // reading or dropping the old value.
+                std::ptr::write(puicommand.add(i), Some(cmd));
                 fetched += 1;
             }
             *pos = (*pos + fetched as usize).min(self.items.len());
@@ -480,6 +482,10 @@ mod tests {
     use super::*;
     use windows::core::Interface;
 
+    /// Tests that create COM objects mutate the process-wide `LIVE_OBJECTS`
+    /// counter, so serialize them just like the `mc-shell` lifetime tests.
+    static COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
     }
@@ -549,6 +555,7 @@ mod tests {
 
     #[test]
     fn root_object_creation_tracks_live_count_and_activation() {
+        let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         // Root object exposes the expected COM identity and flags via raw vtable calls.
         let before = live_object_count();
         let root = create_root_command_with_exe(Path::new(r"C:\nowhere\MediaConverter.exe"));
@@ -576,5 +583,137 @@ mod tests {
             CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
             assert_eq!(s, "Конвертировать");
         }
+    }
+
+    fn take_com_string(pw: PWSTR) -> String {
+        assert!(!pw.0.is_null(), "COM string must not be null");
+        unsafe {
+            let mut len = 0usize;
+            while *pw.0.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(pw.0, len));
+            CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+            s
+        }
+    }
+
+    #[test]
+    fn root_and_subcommand_titles_and_flags() {
+        let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        use windows::Win32::UI::Shell::{ECF_HASSUBCOMMANDS, ECF_ISSEPARATOR};
+        let lang = system_lang();
+        let root = create_root_command_with_exe(Path::new(r"C:\nowhere\MediaConverter.exe"));
+        assert_eq!(
+            take_com_string(unsafe { root.GetTitle(None) }.unwrap()),
+            tr(lang, "menu.convert")
+        );
+        let root_flags = unsafe { root.GetFlags() }.unwrap();
+        assert_eq!(root_flags & ECF_HASSUBCOMMANDS.0 as u32, ECF_HASSUBCOMMANDS.0 as u32);
+
+        let enumerator = unsafe { root.EnumSubCommands() }.unwrap();
+        let mut items: [Option<IExplorerCommand>; 16] = std::array::from_fn(|_| None);
+        let mut fetched = 0u32;
+        let hr = unsafe { enumerator.Next(&mut items, Some(&mut fetched)) };
+        assert_eq!(hr, windows::Win32::Foundation::S_OK);
+        assert_eq!(fetched, 16);
+
+        let titles: Vec<String> = items
+            .iter()
+            .map(|cmd| {
+                let cmd = cmd.as_ref().expect("fetched command");
+                take_com_string(unsafe { cmd.GetTitle(None) }.unwrap())
+            })
+            .collect();
+        let mut expected: Vec<String> = TargetFormat::ALL
+            .iter()
+            .map(|t| t.display_name().to_string())
+            .collect();
+        expected.push(String::new()); // separator title is an allocated empty string
+        expected.push(tr(lang, "menu.settings").to_string());
+        assert_eq!(titles, expected);
+
+        // Format subcommands are normal items; the separator carries ECF_ISSEPARATOR.
+        assert_eq!(unsafe { items[0].as_ref().unwrap().GetFlags() }.unwrap(), 0);
+        let separator = items[14].as_ref().unwrap();
+        let sep_flags = unsafe { separator.GetFlags() }.unwrap();
+        assert_eq!(sep_flags & ECF_ISSEPARATOR.0 as u32, ECF_ISSEPARATOR.0 as u32);
+        let _ = root;
+    }
+
+    #[test]
+    fn enum_next_handles_uninitialized_slots_and_remainders() {
+        let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        use windows::Win32::Foundation::{E_POINTER, S_FALSE, S_OK};
+        let root = create_root_command_with_exe(Path::new(r"C:\nowhere\MediaConverter.exe"));
+        let enumerator = unsafe { root.EnumSubCommands() }.unwrap();
+
+        // Explorer passes uninitialized output storage. Call the raw vtable with a
+        // garbage-filled CoTaskMem buffer; the implementation must overwrite slots
+        // without reading/dropping their previous contents.
+        const REQUESTED: usize = 8;
+        let bytes = REQUESTED * std::mem::size_of::<Option<IExplorerCommand>>();
+        let mem = unsafe { CoTaskMemAlloc(bytes) } as *mut Option<IExplorerCommand>;
+        assert!(!mem.is_null());
+        unsafe {
+            std::ptr::write_bytes(mem as *mut u8, 0xFF, bytes);
+        }
+        let mut fetched = 0u32;
+        let hr = unsafe {
+            (Interface::vtable(&enumerator).Next)(
+                enumerator.as_raw(),
+                REQUESTED as u32,
+                mem as *mut *mut core::ffi::c_void,
+                &mut fetched,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert_eq!(fetched, REQUESTED as u32);
+        unsafe {
+            for i in 0..REQUESTED {
+                assert!((*mem.add(i)).is_some(), "slot {i} was not written");
+            }
+        }
+
+        // The root has 16 entries: 8 remain, and a request for 10 gets S_FALSE.
+        let mut rest: [Option<IExplorerCommand>; 10] = std::array::from_fn(|_| None);
+        let mut fetched_rest = 0u32;
+        let hr = unsafe { enumerator.Next(&mut rest, Some(&mut fetched_rest)) };
+        assert_eq!(hr, S_FALSE);
+        assert_eq!(fetched_rest, 8);
+        assert!(rest.iter().take(8).all(Option::is_some));
+        assert!(rest.iter().skip(8).all(Option::is_none));
+
+        // Exhausted enumerator yields S_FALSE with zero fetched and writes nothing.
+        let mut empty: [Option<IExplorerCommand>; 4] = std::array::from_fn(|_| None);
+        let mut fetched_empty = 99u32;
+        let hr = unsafe { enumerator.Next(&mut empty, Some(&mut fetched_empty)) };
+        assert_eq!(hr, S_FALSE);
+        assert_eq!(fetched_empty, 0);
+        assert!(empty.iter().all(Option::is_none));
+
+        // Null output buffer with celt > 0 is rejected without touching state.
+        let mut fetched_null = 7u32;
+        let hr = unsafe {
+            (Interface::vtable(&enumerator).Next)(
+                enumerator.as_raw(),
+                1,
+                std::ptr::null_mut(),
+                &mut fetched_null,
+            )
+        };
+        assert_eq!(hr, E_POINTER);
+        assert_eq!(fetched_null, 0);
+
+        unsafe {
+            for i in 0..REQUESTED {
+                drop(std::ptr::read(mem.add(i)));
+            }
+            CoTaskMemFree(Some(mem as *const core::ffi::c_void));
+        }
+        drop(rest);
+        drop(empty);
+        drop(enumerator);
+        drop(root);
     }
 }

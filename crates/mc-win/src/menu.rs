@@ -508,15 +508,23 @@ mod tests {
     }
 
     #[test]
-    fn ext_info_lookup_is_used_consistently() {
-        // Verify representative sources are a subset of the table.
+    fn ext_info_lookup_is_case_insensitive_and_complete() {
         for info in EXTENSIONS {
-            assert!(ext_info(&format!(".{}", info.ext.to_uppercase())).is_some());
-            assert_eq!(source_of(info), info.source_type);
+            for variant in [
+                info.ext.to_string(),
+                info.ext.to_ascii_uppercase(),
+                format!(".{}", info.ext),
+                format!(".{}", info.ext.to_ascii_uppercase()),
+            ] {
+                let found = ext_info(&variant).unwrap_or_else(|| panic!("lookup failed: {variant}"));
+                assert_eq!(found.ext, info.ext, "lookup {variant}");
+                assert_eq!(found.source_type, info.source_type, "lookup {variant}");
+                assert_eq!(found.family, info.family, "lookup {variant}");
+            }
+            assert_eq!(mc_core::formats::source_family(info.ext), Some(info.family));
         }
-    }
-
-    fn source_of(info: &mc_core::formats::ExtInfo) -> SourceType {
-        info.source_type
+        for unknown in ["", ".", "txt", "exe", "heic", "avif", "a\\b"] {
+            assert!(ext_info(unknown).is_none(), "unexpectedly accepted {unknown:?}");
+        }
     }
 }

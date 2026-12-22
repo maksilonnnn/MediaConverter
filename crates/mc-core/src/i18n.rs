@@ -247,6 +247,11 @@ pub static CATALOG: &[Entry] = &[
     e!("reason.probe_failed", "не удалось прочитать файл", "could not read the file"),
     e!("reason.no_write", "нет прав на запись в папку", "cannot write to the folder"),
     e!("reason.no_space", "недостаточно места на диске", "not enough disk space"),
+    e!(
+        "reason.subtitle_codec_unsupported",
+        "формат субтитров не поддерживается контейнером MKV",
+        "subtitle format is not supported by the MKV container"
+    ),
     e!("reason.ffmpeg_failed", "ошибка FFmpeg", "FFmpeg error"),
     e!("reason.io", "ошибка файловой системы", "file system error"),
     e!("reason.cancelled", "отменено", "cancelled"),

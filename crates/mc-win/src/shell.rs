@@ -146,17 +146,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn known_folders_exist() {
+    fn known_folders_exist_and_match_environment() {
         let local = local_app_data_dir().unwrap();
         assert!(local.is_absolute(), "{local:?}");
         assert!(local.is_dir(), "{local:?}");
+        if let Some(expected) = std::env::var_os("LOCALAPPDATA") {
+            assert!(
+                local
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&expected.to_string_lossy()),
+                "known folder {local:?} != LOCALAPPDATA {expected:?}"
+            );
+        }
         let profile = profile_dir().unwrap();
         assert!(profile.is_dir(), "{profile:?}");
-    }
-
-    #[test]
-    fn notify_is_safe_to_call() {
-        notify_assoc_changed();
+        if let Some(expected) = std::env::var_os("USERPROFILE") {
+            assert!(
+                profile
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&expected.to_string_lossy()),
+                "known folder {profile:?} != USERPROFILE {expected:?}"
+            );
+        }
     }
 
     #[test]

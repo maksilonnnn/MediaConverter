@@ -7,6 +7,5 @@
 .DS_Store
 /app/
 /_cargo/
-/assets/fonts/
 *.dll.a
 *.d

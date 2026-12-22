@@ -9,6 +9,7 @@ pub enum FailureKind {
     ProbeFailed,
     NoWritePermission,
     NoSpace,
+    SubtitleCodecUnsupported,
     FfmpegFailed,
     Io,
     Cancelled,
@@ -23,6 +24,7 @@ impl FailureKind {
             FailureKind::ProbeFailed => "reason.probe_failed",
             FailureKind::NoWritePermission => "reason.no_write",
             FailureKind::NoSpace => "reason.no_space",
+            FailureKind::SubtitleCodecUnsupported => "reason.subtitle_codec_unsupported",
             FailureKind::FfmpegFailed => "reason.ffmpeg_failed",
             FailureKind::Io => "reason.io",
             FailureKind::Cancelled => "reason.cancelled",
@@ -46,6 +48,11 @@ impl FailureKind {
             || lower.contains("error opening input")
         {
             FailureKind::Unreadable
+        } else if lower.contains("subtitle codec") && lower.contains("is not supported") {
+            // MKV subtitle streams are copied with `-c:s copy`; codecs such as
+            // mov_text cannot be muxed into Matroska and must fail with a
+            // dedicated, localized reason (spec §3.5).
+            FailureKind::SubtitleCodecUnsupported
         } else {
             FailureKind::FfmpegFailed
         }
@@ -76,8 +83,38 @@ mod tests {
             FailureKind::Unreadable
         );
         assert_eq!(
-            FailureKind::from_ffmpeg_stderr("Subtitle codec mov_text (94213) is not supported."),
+            FailureKind::from_ffmpeg_stderr(
+                "[matroska @ 000001] Subtitle codec mov_text (94213) is not supported."
+            ),
+            FailureKind::SubtitleCodecUnsupported
+        );
+        assert_eq!(
+            FailureKind::from_ffmpeg_stderr("Conversion failed!"),
             FailureKind::FfmpegFailed
+        );
+    }
+
+    #[test]
+    fn unsupported_subtitle_reason_is_localized() {
+        use crate::i18n::{tr, Lang};
+        assert_eq!(
+            localize_failure(Lang::Ru, FailureKind::SubtitleCodecUnsupported),
+            tr(Lang::Ru, "reason.subtitle_codec_unsupported")
+        );
+        assert_eq!(
+            localize_failure(Lang::En, FailureKind::SubtitleCodecUnsupported),
+            tr(Lang::En, "reason.subtitle_codec_unsupported")
+        );
+        assert_ne!(localize_failure(Lang::Ru, FailureKind::SubtitleCodecUnsupported), "");
+        assert_ne!(localize_failure(Lang::En, FailureKind::SubtitleCodecUnsupported), "");
+        assert_ne!(localize_failure(Lang::Ru, FailureKind::SubtitleCodecUnsupported), localize_failure(Lang::Ru, FailureKind::FfmpegFailed));
+        assert_eq!(
+            localize_failure(Lang::Ru, FailureKind::SubtitleCodecUnsupported),
+            "формат субтитров не поддерживается контейнером MKV"
+        );
+        assert_eq!(
+            localize_failure(Lang::En, FailureKind::SubtitleCodecUnsupported),
+            "subtitle format is not supported by the MKV container"
         );
     }
 }

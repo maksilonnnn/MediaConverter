@@ -147,12 +147,17 @@ mod tests {
     use windows::Win32::System::Com::IClassFactory;
     use windows::Win32::UI::Shell::{IEnumExplorerCommand, IExplorerCommand};
 
+    /// These tests inspect process-wide COM object counters, so they must not run
+    /// concurrently with each other.
+    static COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn clsid() -> GUID {
         GUID::from_u128(SHELL_HANDLER_CLSID_U128)
     }
 
     #[test]
     fn factory_creation_query_and_lifetime() {
+        let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(DllCanUnloadNow(), S_OK);
         let mut raw: *mut c_void = std::ptr::null_mut();
         let riid = IClassFactory::IID;
@@ -197,6 +202,55 @@ mod tests {
         assert_eq!(factory_object_count(), 0);
         assert_eq!(live_object_count(), 0);
         assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn enum_subcommands_next_returns_command_objects() {
+        let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let factory = create_factory_for_tests();
+        let root: IExplorerCommand = unsafe { factory.CreateInstance(None::<&IUnknown>) }.unwrap();
+        let flags = unsafe { root.GetFlags() }.unwrap();
+        assert_eq!(
+            flags & windows::Win32::UI::Shell::ECF_HASSUBCOMMANDS.0 as u32,
+            windows::Win32::UI::Shell::ECF_HASSUBCOMMANDS.0 as u32
+        );
+        let enumerator = unsafe { root.EnumSubCommands() }.unwrap();
+        let mut batch_commands: [Option<IExplorerCommand>; 4] = std::array::from_fn(|_| None);
+        // 16 entries in total: four full batches of four return S_OK.
+        for batch in 0..4 {
+            let mut fetched = 0u32;
+            let hr = unsafe { enumerator.Next(&mut batch_commands, Some(&mut fetched)) };
+            assert_eq!(hr, S_OK, "batch {batch}");
+            assert_eq!(fetched, 4, "batch {batch}");
+            assert!(batch_commands.iter().all(Option::is_some), "batch {batch}");
+            // The caller owns the returned references and releases them before
+            // reusing the output buffer for the next call.
+            for slot in &mut batch_commands {
+                *slot = None;
+            }
+        }
+        // Exhausted: S_FALSE, zero fetched, output slots untouched.
+        let mut commands: [Option<IExplorerCommand>; 4] = std::array::from_fn(|_| None);
+        let mut fetched = 99u32;
+        let hr = unsafe { enumerator.Next(&mut commands, Some(&mut fetched)) };
+        assert_eq!(hr, S_FALSE);
+        assert_eq!(fetched, 0);
+        assert!(commands.iter().all(Option::is_none));
+        drop(commands);
+        drop(batch_commands);
+        drop(enumerator);
+        drop(root);
+        drop(factory);
+    }
+
+    fn create_factory_for_tests() -> IClassFactory {
+        unsafe {
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let riid = IClassFactory::IID;
+            let hr = DllGetClassObject(&clsid(), &riid, &mut raw);
+            assert_eq!(hr, S_OK);
+            IClassFactory::from_raw(raw)
+        }
     }
 
     #[test]
