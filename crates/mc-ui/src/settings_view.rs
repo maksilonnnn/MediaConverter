@@ -372,6 +372,25 @@ impl SettingsState {
         }
         self.refresh_preview();
 
+        // Footer is drawn FIRST and pinned to the bottom of the available area,
+        // so the buttons stay visible at any window size and content length.
+        // TopBottomPanel draws its own separator line above the buttons.
+        egui::Panel::bottom("settings_buttons").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let valid = self.options().is_some();
+                    if ui
+                        .add_enabled(valid, egui::Button::new(tr(lang, "btn.convert")))
+                        .clicked()
+                    {
+                        action.convert = true;
+                    }
+                    if ui.button(tr(lang, "btn.cancel")).clicked() {
+                        action.cancel = true;
+                    }
+                });
+            });
+
+        // Content scrolls in the remaining height above the footer.
         egui::ScrollArea::vertical()
             .id_salt("settings_main_scroll")
             .auto_shrink([false, false])
@@ -421,20 +440,6 @@ impl SettingsState {
                     ui.small(tr(lang, "settings.preview_incompatible_note"));
                 }
             });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            let valid = self.options().is_some();
-            if ui
-                .add_enabled(valid, egui::Button::new(tr(lang, "btn.convert")))
-                .clicked()
-            {
-                action.convert = true;
-            }
-            if ui.button(tr(lang, "btn.cancel")).clicked() {
-                action.cancel = true;
-            }
-        });
 
         action
     }
@@ -581,5 +586,82 @@ mod tests {
         assert_eq!(state.options().unwrap().resolution, ResolutionLimit::P720);
         state.target = TargetFormat::Gif;
         assert_eq!(state.options().unwrap().resolution, ResolutionLimit::Original);
+    }
+
+    fn render_settings(state: &mut SettingsState, size: [f32; 2]) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size[0], size[1]),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = state.ui(ui);
+            });
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    fn collect_texts(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => out.push((
+                text.galley.text().to_string(),
+                text.visual_bounding_rect(),
+                clip,
+            )),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_texts(shape, clip, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_action_buttons_visible(size: [f32; 2]) {
+        let (init, _) = make_init(Lang::Ru, vec![TargetFormat::Mp4, TargetFormat::Mkv], vec![]);
+        let mut state = SettingsState::new(init);
+        let output = render_settings(&mut state, size);
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, clipped.clip_rect, &mut texts);
+        }
+        for label in ["Конвертировать", "Отмена"] {
+            let matches: Vec<_> = texts.iter().filter(|(text, _, _)| text == label).collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "expected one visible {label:?} label at {size:?}, got {matches:?}"
+            );
+            let (_, rect, clip) = matches[0];
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+            assert!(
+                screen.contains_rect(*rect),
+                "{label:?} at {size:?} is outside the window: {rect:?}"
+            );
+            assert!(
+                clip.contains_rect(*rect),
+                "{label:?} at {size:?} is clipped: rect={rect:?} clip={clip:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_buttons_are_visible_inside_default_window() {
+        assert_action_buttons_visible([580.0, 700.0]);
+    }
+
+    #[test]
+    fn action_buttons_are_visible_at_minimum_window_size() {
+        assert_action_buttons_visible([420.0, 300.0]);
     }
 }
