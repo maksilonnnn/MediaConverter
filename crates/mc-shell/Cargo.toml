@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "MediaConverter Explorer context menu COM handler (IExplorerCommand, plan B)"
+description = "MediaConverter Explorer classic context menu COM handler"
 
 [lib]
 name = "MediaConverterShell"

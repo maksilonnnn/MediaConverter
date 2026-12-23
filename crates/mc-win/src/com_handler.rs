@@ -1,38 +1,59 @@
-//! Explorer context-menu COM handler (Plan B, §5.2).
+//! Classic Explorer context-menu COM handler (`IContextMenu`/`IShellExtInit`).
 //!
-//! The handler is registered per-user under
-//! `HKCU\Software\Classes\SystemFileAssociations\<ext>\shell\MediaConverter` via
-//! `ExplorerCommandHandler={CLSID}` and exposes a root `IExplorerCommand` with format
-//! subcommands and the "With settings…" action. `GetState` validates the current
-//! Explorer selection synchronously and cheaply: it returns `ECS_HIDDEN` for mixed
-//! alias families, unsupported extensions, folders and empty selections, and
-//! `ECS_ENABLED` for a valid single-family selection. `Invoke` launches
-//! `MediaConverter.exe` from the directory containing `MediaConverterShell.dll`
-//! (never from an arbitrary location) and never shows UI itself.
+//! Registered per-user under
+//! `HKCU\Software\Classes\SystemFileAssociations\<ext>\shellex\ContextMenuHandlers\MediaConverter`
+//! with the default value set to the handler CLSID, and the in-process server under
+//! `HKCU\Software\Classes\CLSID\{CLSID}\InprocServer32` pointing at
+//! `MediaConverterShell.dll` in the installation directory.
+//!
+//! The object implements the classic shell extension interfaces:
+//! - `IShellExtInit`: receives the selection through `IDataObject` (`CF_HDROP`) and
+//!   stores the file paths. Folders and non-file items invalidate the selection.
+//! - `IContextMenu`: validates all selected files synchronously. If they are empty,
+//!   unsupported, contain a folder, or mix alias families, nothing is added to the
+//!   menu. Otherwise a cascading submenu "Конвертировать"/"Convert" is added with the
+//!   visible target formats for the selection's alias family, followed by a separator
+//!   and "С настройками…"/"With settings…".
+//!
+//! Invoking a format entry launches `MediaConverter.exe` from the directory containing
+//! `MediaConverterShell.dll` (never from an arbitrary location) with `--fast --to <fmt>`
+//! and the selected paths (or `--paths-file` when the command line would approach the
+//! Win32 limit). The settings entry launches `MediaConverter.exe --settings <paths>`.
+//! The handler itself never shows UI.
 
 use crate::locale::system_lang;
 use crate::menu::{
-    all_format_subcommands, needs_paths_file, selection_info_from_extensions, spawn_args,
-    target_allowed_for_family, MenuCommand, SelectionInfo,
+    needs_paths_file, selection_info_from_extensions, spawn_args, target_allowed_for_family,
+    visible_targets_for_family, MenuCommand,
 };
 use crate::process::{module_path_from_address, spawn_detached};
 use mc_core::formats::TargetFormat;
-use mc_core::i18n::tr;
+use mc_core::i18n::{tr, Lang};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
-use windows::core::{implement, Ref, Result, GUID, HRESULT, PWSTR};
-use windows::Win32::Foundation::E_NOTIMPL;
-use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
-use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER};
+use windows::core::{implement, Ref, Result, HRESULT, PCSTR, PCWSTR, PSTR};
+use windows::Win32::Foundation::{
+    E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, S_FALSE, S_OK,
+};
+use windows::Win32::System::Com::{
+    CoTaskMemAlloc, IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
+};
+use windows::Win32::System::Ole::{ReleaseStgMedium, CF_HDROP};
+use windows::Win32::System::Registry::HKEY;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    IEnumExplorerCommand, IEnumExplorerCommand_Impl, IExplorerCommand, IExplorerCommand_Impl,
-    IShellItemArray, ECF_HASSUBCOMMANDS, ECF_ISSEPARATOR, ECS_ENABLED, ECS_HIDDEN, SIGDN_FILESYSPATH,
+    DragQueryFileW, IContextMenu, IContextMenu_Impl, IShellExtInit, IShellExtInit_Impl,
+    CMINVOKECOMMANDINFO, GCS_HELPTEXTW, GCS_VALIDATEW, GCS_VERBW, HDROP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, InsertMenuW, HMENU, MF_BYPOSITION, MF_POPUP,
+    MF_SEPARATOR, MF_STRING,
 };
 
-/// Number of live COM objects created by this DLL. Used by `DllCanUnloadNow`.
+/// Number of live COM objects created by this module. Used by `DllCanUnloadNow`.
 static LIVE_OBJECTS: AtomicIsize = AtomicIsize::new(0);
 
 /// Returns how many COM objects from this module are currently alive.
@@ -55,41 +76,36 @@ impl Drop for ObjectToken {
     }
 }
 
-/// Kind of command implemented by [`ExplorerCommand`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandKind {
-    Root,
-    Fast(TargetFormat),
-    Settings,
-    Separator,
+/// State shared between `IShellExtInit::Initialize` and `IContextMenu` calls.
+#[derive(Default)]
+struct HandlerState {
+    /// Selected file-system files (empty when initialization failed or saw a folder).
+    paths: Vec<PathBuf>,
+    /// Command table built by the most recent `QueryContextMenu`: offset 0 is the
+    /// submenu root (no direct action), offsets 1.. are format commands, then settings.
+    commands: Vec<Option<MenuCommand>>,
 }
 
-impl CommandKind {
-    fn menu_command(self) -> Option<MenuCommand> {
-        match self {
-            CommandKind::Fast(t) => Some(MenuCommand::Fast(t)),
-            CommandKind::Settings => Some(MenuCommand::Settings),
-            CommandKind::Root | CommandKind::Separator => None,
-        }
-    }
+/// Classic context-menu handler; implements both `IContextMenu` and `IShellExtInit`.
+#[implement(IContextMenu, IShellExtInit)]
+struct ContextMenuHandler {
+    exe_path: Option<PathBuf>,
+    state: Mutex<HandlerState>,
+    _token: ObjectToken,
+}
 
-    fn canonical_guid(self) -> GUID {
-        // Stable per-command GUIDs; the different prefixes keep them distinct.
-        let tag: u128 = match self {
-            CommandKind::Root => 0x4D43_0001_0000_4000_8000_0000_0000_0001,
-            CommandKind::Fast(t) => {
-                let idx = TargetFormat::ALL.iter().position(|x| *x == t).unwrap_or(0) as u128 + 1;
-                0x4D43_0100_0000_4000_8000_0000_0000_0000 | idx
-            }
-            CommandKind::Settings => 0x4D43_0200_0000_4000_8000_0000_0000_0001,
-            CommandKind::Separator => 0x4D43_0300_0000_4000_8000_0000_0000_0001,
-        };
-        GUID::from_u128(tag)
+impl ContextMenuHandler {
+    fn new(exe_path: Option<PathBuf>) -> Self {
+        Self {
+            exe_path,
+            state: Mutex::new(HandlerState::default()),
+            _token: ObjectToken::new(),
+        }
     }
 }
 
 /// Pure helper: validates selected paths as a single supported alias family.
-pub fn validate_selection_paths(paths: &[PathBuf]) -> Option<SelectionInfo> {
+pub fn validate_selection_paths(paths: &[PathBuf]) -> Option<crate::menu::SelectionInfo> {
     if paths.is_empty() {
         return None;
     }
@@ -105,285 +121,288 @@ pub fn validate_selection_paths(paths: &[PathBuf]) -> Option<SelectionInfo> {
     selection_info_from_extensions(exts.iter().map(|s| s.as_str()))
 }
 
-/// Pure helper: whether `kind` is enabled for a selection with the given paths.
-pub fn command_state_for_paths(kind_is_root: bool, target: Option<TargetFormat>, paths: &[PathBuf]) -> bool {
-    if kind_is_root {
-        return validate_selection_paths(paths).is_some();
+/// Builds the command table for a selection: root slot, allowed target formats in
+/// canonical family order (the source's own alias family is hidden), then settings.
+/// Returns `None` for empty, unsupported, or mixed-family selections.
+pub fn build_menu_commands(paths: &[PathBuf]) -> Option<Vec<Option<MenuCommand>>> {
+    let info = validate_selection_paths(paths)?;
+    let mut commands = Vec::new();
+    // Offset 0 belongs to the root popup item itself.
+    commands.push(None);
+    for (_, target) in visible_targets_for_family(info.family) {
+        commands.push(Some(MenuCommand::Fast(target)));
     }
-    let Some(info) = validate_selection_paths(paths) else {
-        return false;
+    commands.push(Some(MenuCommand::Settings));
+    Some(commands)
+}
+
+/// Title for a command offset in the table returned by [`build_menu_commands`].
+fn command_title_for_offset(
+    commands: &[Option<MenuCommand>],
+    offset: usize,
+    lang: Lang,
+) -> Option<String> {
+    if commands.is_empty() {
+        return None;
+    }
+    match offset {
+        0 => Some(tr(lang, "menu.convert").to_string()),
+        i => commands
+            .get(i)
+            .and_then(|cmd| *cmd)
+            .map(|cmd| cmd.verb(lang)),
+    }
+}
+
+/// Whether `offset` is a valid menu command offset for the current command table.
+fn offset_is_valid(commands: &[Option<MenuCommand>], offset: usize) -> bool {
+    offset == 0 || commands.get(offset).map(|c| c.is_some()).unwrap_or(false)
+}
+
+/// Extracts `CF_HDROP` file paths from the shell data object without copying them
+/// through the clipboard.
+fn extract_paths(data_object: &IDataObject) -> Vec<PathBuf> {
+    let format = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
     };
-    match target {
-        Some(t) => target_allowed_for_family(info.family, t),
-        None => true,
+    let mut medium = match unsafe { data_object.GetData(&format) } {
+        Ok(m) => m,
+        Err(_) => return Vec::new(),
+    };
+    let hdrop = HDROP(unsafe { medium.u.hGlobal }.0);
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    let mut paths = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let len = unsafe { DragQueryFileW(hdrop, i, None) };
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
+        if copied == 0 {
+            continue;
+        }
+        buf.truncate(copied as usize);
+        paths.push(PathBuf::from(OsString::from_wide(&buf)));
     }
+    unsafe {
+        ReleaseStgMedium(&mut medium);
+    }
+    paths
 }
 
-#[implement(IExplorerCommand)]
-struct ExplorerCommand {
-    kind: CommandKind,
-    exe_path: Option<PathBuf>,
-    _token: ObjectToken,
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-impl ExplorerCommand {
-    fn new(kind: CommandKind, exe_path: Option<PathBuf>) -> Self {
-        Self {
-            kind,
-            exe_path,
-            _token: ObjectToken::new(),
-        }
-    }
-
-    fn title(&self) -> String {
-        let lang = system_lang();
-        match self.kind {
-            CommandKind::Root => tr(lang, "menu.convert").to_string(),
-            CommandKind::Fast(t) => t.display_name().to_string(),
-            CommandKind::Settings => tr(lang, "menu.settings").to_string(),
-            // Separators have no visible title, but GetTitle still returns a
-            // valid (empty) COM-allocated string rather than a null pointer.
-            CommandKind::Separator => String::new(),
-        }
-    }
-
-    fn state(&self, array: Ref<IShellItemArray>) -> u32 {
-        let valid = selection_paths(&array)
-            .map(|paths| command_state_for_paths(self.kind == CommandKind::Root, None, &paths))
-            .unwrap_or(false);
-        // Fast targets need the target-specific check.
-        let enabled = match self.kind {
-            CommandKind::Fast(t) => selection_paths(&array)
-                .map(|paths| command_state_for_paths(false, Some(t), &paths))
-                .unwrap_or(false),
-            _ => valid,
+/// Appends the commands (formats, separator, settings) to `submenu`.
+fn populate_submenu(
+    submenu: HMENU,
+    commands: &[Option<MenuCommand>],
+    id_cmd_first: u32,
+    lang: Lang,
+) -> Result<()> {
+    for (offset, command) in commands.iter().enumerate() {
+        let Some(command) = command else {
+            continue;
         };
-        if enabled {
-            ECS_ENABLED.0 as u32
-        } else {
-            ECS_HIDDEN.0 as u32
-        }
-    }
-
-    fn invoke(&self, array: Ref<IShellItemArray>) {
-        let Some(cmd) = self.kind.menu_command() else {
-            return;
-        };
-        let Some(exe) = self.exe_path.as_deref() else {
-            return;
-        };
-        let Some(paths) = selection_paths(&array) else {
-            return;
-        };
-        let Some(info) = validate_selection_paths(&paths) else {
-            return;
-        };
-        if let MenuCommand::Fast(t) = cmd {
-            if !target_allowed_for_family(info.family, t) {
-                return;
+        if *command == MenuCommand::Settings {
+            unsafe {
+                AppendMenuW(submenu, MF_SEPARATOR, 0, PCWSTR::null())?;
             }
         }
-        launch_converter(exe, cmd, &paths);
-    }
-}
-
-impl IExplorerCommand_Impl for ExplorerCommand_Impl {
-    fn GetTitle(&self, _psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
-        allocate_pwstr(&self.title())
-    }
-
-    fn GetIcon(&self, _psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
-        Err(E_NOTIMPL.into())
-    }
-
-    fn GetToolTip(&self, _psiitemarray: Ref<IShellItemArray>) -> Result<PWSTR> {
-        Err(E_NOTIMPL.into())
-    }
-
-    fn GetCanonicalName(&self) -> Result<GUID> {
-        Ok(self.kind.canonical_guid())
-    }
-
-    fn GetState(&self, psiitemarray: Ref<IShellItemArray>, _foktobeslow: windows::core::BOOL) -> Result<u32> {
-        Ok(self.state(psiitemarray))
-    }
-
-    fn Invoke(
-        &self,
-        psiitemarray: Ref<IShellItemArray>,
-        _pbc: Ref<windows::Win32::System::Com::IBindCtx>,
-    ) -> Result<()> {
-        self.invoke(psiitemarray);
-        Ok(())
-    }
-
-    fn GetFlags(&self) -> Result<u32> {
-        let flags = match self.kind {
-            CommandKind::Root => ECF_HASSUBCOMMANDS.0 as u32,
-            CommandKind::Separator => ECF_ISSEPARATOR.0 as u32,
-            _ => 0,
-        };
-        Ok(flags)
-    }
-
-    fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
-        let items: Vec<CommandKind> = match self.kind {
-            CommandKind::Root => {
-                let mut v: Vec<CommandKind> = all_format_subcommands()
-                    .into_iter()
-                    .map(|c| match c {
-                        MenuCommand::Fast(t) => CommandKind::Fast(t),
-                        MenuCommand::Settings => CommandKind::Settings,
-                    })
-                    .collect();
-                v.push(CommandKind::Settings);
-                let mut with_sep = Vec::with_capacity(v.len() + 1);
-                for item in v {
-                    if item == CommandKind::Settings {
-                        with_sep.push(CommandKind::Separator);
-                    }
-                    with_sep.push(item);
-                }
-                with_sep
-            }
-            _ => Vec::new(),
-        };
-        let exe = self.exe_path.clone();
-        let enum_obj: IEnumExplorerCommand = SubCommandEnum {
-            items,
-            exe_path: exe,
-            pos: Mutex::new(0),
-            _token: ObjectToken::new(),
-        }
-        .into();
-        Ok(enum_obj)
-    }
-}
-
-#[implement(IEnumExplorerCommand)]
-struct SubCommandEnum {
-    items: Vec<CommandKind>,
-    exe_path: Option<PathBuf>,
-    pos: Mutex<usize>,
-    _token: ObjectToken,
-}
-
-impl IEnumExplorerCommand_Impl for SubCommandEnum_Impl {
-    fn Next(
-        &self,
-        celt: u32,
-        puicommand: *mut Option<IExplorerCommand>,
-        pceltfetched: *mut u32,
-    ) -> HRESULT {
+        let label = wide_null(&command.verb(lang));
+        let id = id_cmd_first.wrapping_add(offset as u32) as usize;
         unsafe {
-            if puicommand.is_null() && celt > 0 {
-                if !pceltfetched.is_null() {
-                    *pceltfetched = 0;
-                }
-                return windows::Win32::Foundation::E_POINTER;
-            }
-            let mut pos = self.pos.lock().unwrap_or_else(|p| p.into_inner());
-            let mut fetched = 0u32;
-            for i in 0..celt as usize {
-                let Some(kind) = self.items.get(*pos + i).copied() else {
-                    break;
-                };
-                let cmd: IExplorerCommand =
-                    ExplorerCommand::new(kind, self.exe_path.clone()).into();
-                // The caller owns this output slot and its previous contents are
-                // uninitialized memory: write the new interface pointer without
-                // reading or dropping the old value.
-                std::ptr::write(puicommand.add(i), Some(cmd));
-                fetched += 1;
-            }
-            *pos = (*pos + fetched as usize).min(self.items.len());
-            if !pceltfetched.is_null() {
-                *pceltfetched = fetched;
-            }
-            drop(pos);
-            if fetched == celt {
-                HRESULT(0)
-            } else {
-                // S_FALSE: fewer than requested elements were returned.
-                HRESULT(1)
-            }
+            AppendMenuW(submenu, MF_STRING, id, PCWSTR(label.as_ptr()))?;
         }
     }
-
-    fn Skip(&self, celt: u32) -> Result<()> {
-        let mut pos = self.pos.lock().unwrap_or_else(|p| p.into_inner());
-        *pos = (*pos + celt as usize).min(self.items.len());
-        Ok(())
-    }
-
-    fn Reset(&self) -> Result<()> {
-        let mut pos = self.pos.lock().unwrap_or_else(|p| p.into_inner());
-        *pos = 0;
-        Ok(())
-    }
-
-    fn Clone(&self) -> Result<IEnumExplorerCommand> {
-        let pos = *self.pos.lock().unwrap_or_else(|p| p.into_inner());
-        let cloned: IEnumExplorerCommand = SubCommandEnum {
-            items: self.items.clone(),
-            exe_path: self.exe_path.clone(),
-            pos: Mutex::new(pos),
-            _token: ObjectToken::new(),
-        }
-        .into();
-        Ok(cloned)
-    }
+    Ok(())
 }
 
-/// Allocates a COM-task string (UTF-16 + NUL) for Explorer.
-fn allocate_pwstr(s: &str) -> Result<PWSTR> {
+/// Copies `text` into a caller-supplied UTF-16 buffer (`cchmax` includes the NUL).
+fn write_wide(pszname: PSTR, cchmax: u32, text: &str) -> Result<()> {
+    if pszname.0.is_null() || cchmax == 0 {
+        return Err(E_POINTER.into());
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let max = (cchmax as usize).saturating_sub(1);
+    let n = units.len().min(max);
+    unsafe {
+        let dst = pszname.0 as *mut u16;
+        for (i, unit) in units.iter().take(n).enumerate() {
+            *dst.add(i) = *unit;
+        }
+        *dst.add(n) = 0;
+    }
+    Ok(())
+}
+
+/// Extracts the command offset from `lpVerb` when it is a `MAKEINTRESOURCE` atom.
+/// String verbs (canonical shell verbs) are not used by this handler.
+fn invoke_atom_offset(lp_verb: PCSTR) -> Option<usize> {
+    let raw = lp_verb.0 as usize;
+    // An atom fits in the low 16 bits; string pointers have a non-zero high word.
+    (raw < 0x10000).then_some(raw)
+}
+
+/// Allocates a COM-task string (UTF-16 + NUL).
+fn allocate_pwstr(s: &str) -> Result<windows::core::PWSTR> {
     let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = units.len() * std::mem::size_of::<u16>();
     let raw = unsafe { CoTaskMemAlloc(bytes) } as *mut u16;
     if raw.is_null() {
-        return Err(windows::Win32::Foundation::E_OUTOFMEMORY.into());
+        return Err(E_OUTOFMEMORY.into());
     }
     unsafe {
         std::ptr::copy_nonoverlapping(units.as_ptr(), raw, units.len());
     }
-    Ok(PWSTR(raw))
+    Ok(windows::core::PWSTR(raw))
 }
 
-/// Extracts the file-system paths of an Explorer selection. Returns `None` when the
-/// array is null/empty, an item is not a filesystem file, or a path cannot be read.
-fn selection_paths(array: &Ref<IShellItemArray>) -> Option<Vec<PathBuf>> {
-    let array = array.as_ref()?;
-    let count = unsafe { array.GetCount() }.ok()?;
-    if count == 0 {
-        return None;
+impl IShellExtInit_Impl for ContextMenuHandler_Impl {
+    fn Initialize(
+        &self,
+        _pidlfolder: *const ITEMIDLIST,
+        pdtobj: Ref<IDataObject>,
+        _hkeyprogid: HKEY,
+    ) -> Result<()> {
+        let raw = pdtobj
+            .as_ref()
+            .map(extract_paths)
+            .unwrap_or_default();
+        // Any non-file item (for example a folder selected together with a media file)
+        // invalidates the whole selection so the menu stays hidden.
+        let all_files = !raw.is_empty()
+            && raw
+                .iter()
+                .all(|p| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false));
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.commands.clear();
+        state.paths = if all_files { raw } else { Vec::new() };
+        Ok(())
     }
-    let mut paths = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let item = unsafe { array.GetItemAt(i) }.ok()?;
-        let mask = SFGAO_FILESYSTEM | SFGAO_FOLDER;
-        let attrs = match unsafe { item.GetAttributes(mask) } {
-            Ok(a) => a,
-            Err(_) => return None,
+}
+
+impl IContextMenu_Impl for ContextMenuHandler_Impl {
+    fn QueryContextMenu(
+        &self,
+        hmenu: HMENU,
+        indexmenu: u32,
+        idcmdfirst: u32,
+        idcmdlast: u32,
+        _uflags: u32,
+    ) -> HRESULT {
+        if hmenu.0.is_null() {
+            return E_INVALIDARG;
+        }
+        let lang = system_lang();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.commands.clear();
+        let Some(commands) = build_menu_commands(&state.paths) else {
+            return S_OK;
         };
-        if (attrs.0 & SFGAO_FILESYSTEM.0) == 0 || (attrs.0 & SFGAO_FOLDER.0) != 0 {
-            return None;
+        // Explorer gives a large ID range; bail out cleanly if it is too small.
+        let needed = commands.len() as u32;
+        if needed > idcmdlast.saturating_sub(idcmdfirst).saturating_add(1) {
+            return S_OK;
         }
-        let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
-        if name.0.is_null() {
-            return None;
+        let submenu = match unsafe { CreatePopupMenu() } {
+            Ok(menu) if !menu.0.is_null() => menu,
+            _ => return E_FAIL,
+        };
+        if let Err(err) = populate_submenu(submenu, &commands, idcmdfirst, lang) {
+            let _ = unsafe { DestroyMenu(submenu) };
+            return err.code();
         }
-        let mut len = 0usize;
-        unsafe {
-            while *name.0.add(len) != 0 {
-                len += 1;
+        let title = wide_null(tr(lang, "menu.convert"));
+        let inserted = unsafe {
+            InsertMenuW(
+                hmenu,
+                indexmenu,
+                MF_BYPOSITION | MF_POPUP | MF_STRING,
+                submenu.0 as usize,
+                PCWSTR(title.as_ptr()),
+            )
+        };
+        if inserted.is_err() {
+            let _ = unsafe { DestroyMenu(submenu) };
+            return E_FAIL;
+        }
+        state.commands = commands;
+        // Success HRESULT whose low word is the number of command IDs needed
+        // (highest offset used + 1); Explorer uses this to size the ID range.
+        HRESULT(state.commands.len() as i32)
+    }
+
+    fn InvokeCommand(&self, pici: *const CMINVOKECOMMANDINFO) -> Result<()> {
+        if pici.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let info = unsafe { &*pici };
+        if info.cbSize < std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32 {
+            return Err(E_INVALIDARG.into());
+        }
+        let Some(offset) = invoke_atom_offset(info.lpVerb) else {
+            return Err(E_INVALIDARG.into());
+        };
+        let (command, paths, exe) = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(Some(command)) = state.commands.get(offset).copied() else {
+                return Err(E_INVALIDARG.into());
+            };
+            let Some(selection) = validate_selection_paths(&state.paths) else {
+                return Err(E_INVALIDARG.into());
+            };
+            if let MenuCommand::Fast(target) = command {
+                if !target_allowed_for_family(selection.family, target) {
+                    return Err(E_INVALIDARG.into());
+                }
             }
-            let units = std::slice::from_raw_parts(name.0, len);
-            let os = OsString::from_wide(units);
-            CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
-            paths.push(PathBuf::from(os));
+            let Some(exe) = self.exe_path.clone() else {
+                return Err(E_FAIL.into());
+            };
+            (command, state.paths.clone(), exe)
+        };
+        launch_converter(&exe, command, &paths);
+        Ok(())
+    }
+
+    fn GetCommandString(
+        &self,
+        idcmd: usize,
+        utype: u32,
+        _preserved: *const u32,
+        pszname: PSTR,
+        cchmax: u32,
+    ) -> Result<()> {
+        let lang = system_lang();
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let title = command_title_for_offset(&state.commands, idcmd, lang);
+        match utype {
+            GCS_VERBW | GCS_HELPTEXTW => match title {
+                Some(title) => write_wide(pszname, cchmax, &title),
+                None => Err(E_INVALIDARG.into()),
+            },
+            GCS_VALIDATEW => {
+                if offset_is_valid(&state.commands, idcmd) {
+                    Ok(())
+                } else {
+                    Err(S_FALSE.into())
+                }
+            }
+            _ => Err(E_NOTIMPL.into()),
         }
     }
-    Some(paths)
+}
+
+/// Task-memory string for callers that need one (for example shell diagnostics).
+pub fn allocate_title(s: &str) -> Result<windows::core::PWSTR> {
+    allocate_pwstr(s)
 }
 
 static PATHS_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -454,33 +473,32 @@ pub fn launch_converter(exe: &Path, command: MenuCommand, paths: &[PathBuf]) {
 }
 
 fn current_dll_exe_path() -> Option<PathBuf> {
-    let dll = module_path_from_address(create_root_command as *const ()).ok()?;
+    let dll = module_path_from_address(create_context_menu as *const ()).ok()?;
     Some(dll.parent()?.join("MediaConverter.exe"))
 }
 
-/// Creates the root `IExplorerCommand` object for the DLL. The executable is resolved
+/// Creates the classic context-menu handler for the DLL. The executable is resolved
 /// relative to the DLL's own module path (the installation directory).
-pub fn create_root_command() -> IExplorerCommand {
-    ExplorerCommand::new(CommandKind::Root, current_dll_exe_path()).into()
+pub fn create_context_menu() -> IContextMenu {
+    ContextMenuHandler::new(current_dll_exe_path()).into()
 }
 
-/// Creates a command object for tests or diagnostics with an explicit executable path.
-pub fn create_root_command_with_exe(exe_path: &Path) -> IExplorerCommand {
-    ExplorerCommand::new(CommandKind::Root, Some(exe_path.to_path_buf())).into()
+/// Creates a handler with an explicit executable path (tests/diagnostics).
+pub fn create_context_menu_with_exe(exe_path: &Path) -> IContextMenu {
+    ContextMenuHandler::new(Some(exe_path.to_path_buf())).into()
 }
 
-/// Formats used by the root enumerator, for documentation/tests.
-pub fn root_subcommand_specs() -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = TargetFormat::ALL.iter().map(|t| t.id()).collect();
-    out.push("separator");
-    out.push("settings");
-    out
+/// Target formats in the handler's submenu order, for documentation/tests.
+pub fn target_commands_in_order() -> Vec<&'static str> {
+    TargetFormat::ALL.iter().map(|t| t.id()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::core::Interface;
+    use windows::Win32::Foundation::S_OK;
+    use windows::Win32::System::Com::CoTaskMemFree;
 
     /// Tests that create COM objects mutate the process-wide `LIVE_OBJECTS`
     /// counter, so serialize them just like the `mc-shell` lifetime tests.
@@ -490,19 +508,19 @@ mod tests {
         PathBuf::from(s)
     }
 
-    #[test]
-    fn canonical_guids_are_unique() {
-        let mut kinds = vec![CommandKind::Root, CommandKind::Settings, CommandKind::Separator];
-        for t in TargetFormat::ALL {
-            kinds.push(CommandKind::Fast(t));
-        }
-        let mut guids: Vec<String> = kinds
+    fn commands(paths: &[PathBuf]) -> Vec<Option<MenuCommand>> {
+        build_menu_commands(paths).expect("valid selection")
+    }
+
+    fn fast(commands: &[Option<MenuCommand>]) -> Vec<TargetFormat> {
+        commands
             .iter()
-            .map(|k| format!("{:?}", k.canonical_guid()))
-            .collect();
-        guids.sort();
-        guids.dedup();
-        assert_eq!(guids.len(), kinds.len());
+            .flatten()
+            .filter_map(|c| match c {
+                MenuCommand::Fast(t) => Some(*t),
+                MenuCommand::Settings => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -525,55 +543,126 @@ mod tests {
     }
 
     #[test]
-    fn state_rules_for_root_and_formats() {
-        let png = vec![p(r"C:\a\x.png")];
-        let jpg = vec![p(r"C:\a\x.jpg")];
-        let mp4 = vec![p(r"C:\a\x.mp4")];
-        let mixed = vec![p(r"C:\a\x.png"), p(r"C:\a\y.jpg")];
-        assert!(command_state_for_paths(true, None, &png));
-        assert!(!command_state_for_paths(true, None, &[]));
-        assert!(!command_state_for_paths(true, None, &mixed));
-        assert!(command_state_for_paths(false, Some(TargetFormat::Jpg), &png));
-        assert!(!command_state_for_paths(false, Some(TargetFormat::Png), &png));
-        assert!(!command_state_for_paths(false, Some(TargetFormat::Jpg), &jpg));
-        assert!(!command_state_for_paths(false, Some(TargetFormat::Mp4), &png));
-        assert!(command_state_for_paths(false, Some(TargetFormat::Mkv), &mp4));
-        assert!(!command_state_for_paths(false, Some(TargetFormat::Mp4), &mp4));
-        assert!(command_state_for_paths(false, None, &png)); // settings
-        assert!(!command_state_for_paths(false, None, &mixed));
+    fn menu_commands_follow_family_rules_and_hide_source_format() {
+        let png = commands(&[p(r"C:\a\x.png")]);
+        assert_eq!(fast(&png), vec![TargetFormat::Jpg, TargetFormat::Webp, TargetFormat::Bmp]);
+        let jpg = commands(&[p(r"C:\a\x.jpg")]);
+        assert_eq!(fast(&jpg), vec![TargetFormat::Png, TargetFormat::Webp, TargetFormat::Bmp]);
+        // Alias family members share the same hidden source format and target list.
+        let jpeg = commands(&[p(r"C:\a\x.jpeg")]);
+        assert_eq!(fast(&jpeg), fast(&jpg));
+        let mixed_same_family = commands(&[p(r"C:\a\x.jpg"), p(r"C:\a\y.jpeg")]);
+        assert_eq!(mixed_same_family, jpg);
+        let mp4 = commands(&[p(r"C:\a\x.mp4")]);
+        assert_eq!(
+            fast(&mp4),
+            vec![
+                TargetFormat::Mkv,
+                TargetFormat::Webm,
+                TargetFormat::Avi,
+                TargetFormat::Gif,
+                TargetFormat::Mp3
+            ]
+        );
+        let mp4_alias = commands(&[p(r"C:\a\x.m4v")]);
+        assert_eq!(mp4_alias, mp4);
+        let mp3 = commands(&[p(r"C:\a\x.mp3")]);
+        assert_eq!(
+            fast(&mp3),
+            vec![TargetFormat::Wav, TargetFormat::Flac, TargetFormat::M4a, TargetFormat::Ogg]
+        );
+        // Every command table is root slot, formats..., settings (separator is drawn
+        // before settings, not stored as a command).
+        for table in [&png, &jpg, &mp4, &mp3] {
+            assert_eq!(table[0], None);
+            assert_eq!(table.last().copied().flatten(), Some(MenuCommand::Settings));
+            assert!(table[1..table.len() - 1].iter().all(|c| matches!(c, Some(MenuCommand::Fast(_)))));
+        }
     }
 
     #[test]
-    fn root_subcommands_order_and_targets() {
-        let specs = root_subcommand_specs();
-        assert_eq!(specs.len(), 16);
-        assert_eq!(&specs[14..], ["separator", "settings"]);
-        let targets: Vec<&str> = specs[..14].to_vec();
-        let expected: Vec<&str> = TargetFormat::ALL.iter().map(|t| t.id()).collect();
-        assert_eq!(targets, expected);
+    fn mixed_or_unsupported_selections_hide_the_menu() {
+        assert!(build_menu_commands(&[]).is_none());
+        assert!(build_menu_commands(&[p(r"C:\a\x.jpg"), p(r"C:\a\y.png")]).is_none());
+        assert!(build_menu_commands(&[p(r"C:\a\x.png"), p(r"C:\a\y.txt")]).is_none());
+        assert!(build_menu_commands(&[p(r"C:\a\folder")]).is_none());
     }
 
     #[test]
-    fn root_object_creation_tracks_live_count_and_activation() {
+    fn command_titles_and_offsets_match_the_table() {
+        let jpg = commands(&[p(r"C:\a\x.jpg")]);
+        // Root is offset 0; formats start at 1; settings is last.
+        assert_eq!(
+            command_title_for_offset(&jpg, 0, Lang::Ru).as_deref(),
+            Some("Конвертировать")
+        );
+        assert_eq!(
+            command_title_for_offset(&jpg, 0, Lang::En).as_deref(),
+            Some("Convert")
+        );
+        assert_eq!(
+            command_title_for_offset(&jpg, 1, Lang::Ru).as_deref(),
+            Some("PNG")
+        );
+        let last = jpg.len() - 1;
+        assert_eq!(
+            command_title_for_offset(&jpg, last, Lang::Ru).as_deref(),
+            Some("С настройками…")
+        );
+        assert_eq!(
+            command_title_for_offset(&jpg, last, Lang::En).as_deref(),
+            Some("With settings…")
+        );
+        assert!(command_title_for_offset(&jpg, last + 1, Lang::Ru).is_none());
+        assert!(command_title_for_offset(&[], 0, Lang::Ru).is_none());
+        assert!(offset_is_valid(&jpg, 0));
+        assert!(offset_is_valid(&jpg, last));
+        assert!(!offset_is_valid(&jpg, last + 1));
+    }
+
+    #[test]
+    fn invoke_atom_offsets_accept_only_integer_resource_verbs() {
+        assert_eq!(invoke_atom_offset(PCSTR(0 as *const u8)), Some(0));
+        assert_eq!(invoke_atom_offset(PCSTR(3 as *const u8)), Some(3));
+        let text = b"open\0";
+        assert_eq!(invoke_atom_offset(PCSTR(text.as_ptr())), None);
+    }
+
+    #[test]
+    fn write_wide_copies_and_truncates_utf16_titles() {
+        let mut buf = vec![0u16; 16];
+        write_wide(PSTR(buf.as_mut_ptr() as *mut u8), buf.len() as u32, "PNG").unwrap();
+        let end = buf.iter().position(|&u| u == 0).unwrap();
+        assert_eq!(String::from_utf16(&buf[..end]).unwrap(), "PNG");
+
+        let mut small = vec![0u16; 3];
+        write_wide(PSTR(small.as_mut_ptr() as *mut u8), 3, "Конвертировать").unwrap();
+        let end = small.iter().position(|&u| u == 0).unwrap();
+        assert_eq!(end, 2);
+        assert_eq!(String::from_utf16(&small[..end]).unwrap(), "Ко");
+        assert!(write_wide(PSTR(std::ptr::null_mut()), 10, "x").is_err());
+        assert!(write_wide(PSTR(buf.as_mut_ptr() as *mut u8), 0, "x").is_err());
+    }
+
+    #[test]
+    fn handler_object_lifetime_and_interfaces() {
         let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        // Root object exposes the expected COM identity and flags via raw vtable calls.
         let before = live_object_count();
-        let root = create_root_command_with_exe(Path::new(r"C:\nowhere\MediaConverter.exe"));
+        let handler = create_context_menu_with_exe(Path::new(r"C:\nowhere\MediaConverter.exe"));
         assert!(live_object_count() > before);
-        let raw = root.as_raw();
+        let raw = handler.as_raw();
         assert!(!raw.is_null());
-        // QueryInterface(IUnknown) works on generated implementation types.
-        let unk: windows::core::IUnknown = root.cast().unwrap();
-        assert!(!unk.as_raw().is_null());
-        drop(unk);
-        drop(root);
-        // Live count returns to baseline once all interface references are released.
+        // The same COM object implements both classic shell extension interfaces.
+        let shell_init: IShellExtInit = handler.cast().unwrap();
+        assert!(!shell_init.as_raw().is_null());
+        drop(shell_init);
+        drop(handler);
         assert_eq!(live_object_count(), before);
     }
 
     #[test]
-    fn allocations_use_com_task_memory() {
-        let pw = allocate_pwstr("Конвертировать").unwrap();
+    fn allocating_com_title_uses_task_memory() {
+        let pw = allocate_title("Конвертировать").unwrap();
         unsafe {
             let mut len = 0;
             while *pw.0.add(len) != 0 {
@@ -585,135 +674,22 @@ mod tests {
         }
     }
 
-    fn take_com_string(pw: PWSTR) -> String {
-        assert!(!pw.0.is_null(), "COM string must not be null");
-        unsafe {
-            let mut len = 0usize;
-            while *pw.0.add(len) != 0 {
-                len += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(pw.0, len));
-            CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
-            s
-        }
+    #[test]
+    fn target_command_specs_cover_all_formats() {
+        let specs = target_commands_in_order();
+        assert_eq!(specs.len(), 14);
+        let expected: Vec<&str> = TargetFormat::ALL.iter().map(|t| t.id()).collect();
+        assert_eq!(specs, expected);
     }
 
     #[test]
-    fn root_and_subcommand_titles_and_flags() {
+    fn query_and_invoke_reject_null_menu() {
         let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        use windows::Win32::UI::Shell::{ECF_HASSUBCOMMANDS, ECF_ISSEPARATOR};
-        let lang = system_lang();
-        let root = create_root_command_with_exe(Path::new(r"C:\nowhere\MediaConverter.exe"));
-        assert_eq!(
-            take_com_string(unsafe { root.GetTitle(None) }.unwrap()),
-            tr(lang, "menu.convert")
-        );
-        let root_flags = unsafe { root.GetFlags() }.unwrap();
-        assert_eq!(root_flags & ECF_HASSUBCOMMANDS.0 as u32, ECF_HASSUBCOMMANDS.0 as u32);
-
-        let enumerator = unsafe { root.EnumSubCommands() }.unwrap();
-        let mut items: [Option<IExplorerCommand>; 16] = std::array::from_fn(|_| None);
-        let mut fetched = 0u32;
-        let hr = unsafe { enumerator.Next(&mut items, Some(&mut fetched)) };
-        assert_eq!(hr, windows::Win32::Foundation::S_OK);
-        assert_eq!(fetched, 16);
-
-        let titles: Vec<String> = items
-            .iter()
-            .map(|cmd| {
-                let cmd = cmd.as_ref().expect("fetched command");
-                take_com_string(unsafe { cmd.GetTitle(None) }.unwrap())
-            })
-            .collect();
-        let mut expected: Vec<String> = TargetFormat::ALL
-            .iter()
-            .map(|t| t.display_name().to_string())
-            .collect();
-        expected.push(String::new()); // separator title is an allocated empty string
-        expected.push(tr(lang, "menu.settings").to_string());
-        assert_eq!(titles, expected);
-
-        // Format subcommands are normal items; the separator carries ECF_ISSEPARATOR.
-        assert_eq!(unsafe { items[0].as_ref().unwrap().GetFlags() }.unwrap(), 0);
-        let separator = items[14].as_ref().unwrap();
-        let sep_flags = unsafe { separator.GetFlags() }.unwrap();
-        assert_eq!(sep_flags & ECF_ISSEPARATOR.0 as u32, ECF_ISSEPARATOR.0 as u32);
-        let _ = root;
-    }
-
-    #[test]
-    fn enum_next_handles_uninitialized_slots_and_remainders() {
-        let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        use windows::Win32::Foundation::{E_POINTER, S_FALSE, S_OK};
-        let root = create_root_command_with_exe(Path::new(r"C:\nowhere\MediaConverter.exe"));
-        let enumerator = unsafe { root.EnumSubCommands() }.unwrap();
-
-        // Explorer passes uninitialized output storage. Call the raw vtable with a
-        // garbage-filled CoTaskMem buffer; the implementation must overwrite slots
-        // without reading/dropping their previous contents.
-        const REQUESTED: usize = 8;
-        let bytes = REQUESTED * std::mem::size_of::<Option<IExplorerCommand>>();
-        let mem = unsafe { CoTaskMemAlloc(bytes) } as *mut Option<IExplorerCommand>;
-        assert!(!mem.is_null());
-        unsafe {
-            std::ptr::write_bytes(mem as *mut u8, 0xFF, bytes);
-        }
-        let mut fetched = 0u32;
-        let hr = unsafe {
-            (Interface::vtable(&enumerator).Next)(
-                enumerator.as_raw(),
-                REQUESTED as u32,
-                mem as *mut *mut core::ffi::c_void,
-                &mut fetched,
-            )
-        };
-        assert_eq!(hr, S_OK);
-        assert_eq!(fetched, REQUESTED as u32);
-        unsafe {
-            for i in 0..REQUESTED {
-                assert!((*mem.add(i)).is_some(), "slot {i} was not written");
-            }
-        }
-
-        // The root has 16 entries: 8 remain, and a request for 10 gets S_FALSE.
-        let mut rest: [Option<IExplorerCommand>; 10] = std::array::from_fn(|_| None);
-        let mut fetched_rest = 0u32;
-        let hr = unsafe { enumerator.Next(&mut rest, Some(&mut fetched_rest)) };
-        assert_eq!(hr, S_FALSE);
-        assert_eq!(fetched_rest, 8);
-        assert!(rest.iter().take(8).all(Option::is_some));
-        assert!(rest.iter().skip(8).all(Option::is_none));
-
-        // Exhausted enumerator yields S_FALSE with zero fetched and writes nothing.
-        let mut empty: [Option<IExplorerCommand>; 4] = std::array::from_fn(|_| None);
-        let mut fetched_empty = 99u32;
-        let hr = unsafe { enumerator.Next(&mut empty, Some(&mut fetched_empty)) };
-        assert_eq!(hr, S_FALSE);
-        assert_eq!(fetched_empty, 0);
-        assert!(empty.iter().all(Option::is_none));
-
-        // Null output buffer with celt > 0 is rejected without touching state.
-        let mut fetched_null = 7u32;
-        let hr = unsafe {
-            (Interface::vtable(&enumerator).Next)(
-                enumerator.as_raw(),
-                1,
-                std::ptr::null_mut(),
-                &mut fetched_null,
-            )
-        };
-        assert_eq!(hr, E_POINTER);
-        assert_eq!(fetched_null, 0);
-
-        unsafe {
-            for i in 0..REQUESTED {
-                drop(std::ptr::read(mem.add(i)));
-            }
-            CoTaskMemFree(Some(mem as *const core::ffi::c_void));
-        }
-        drop(rest);
-        drop(empty);
-        drop(enumerator);
-        drop(root);
+        let handler = create_context_menu_with_exe(Path::new(r"C:\nowhere\MediaConverter.exe"));
+        let hr = unsafe { handler.QueryContextMenu(HMENU::default(), 0, 1, 0x7FFF, 0) };
+        assert_eq!(hr, E_INVALIDARG);
+        let err = unsafe { handler.InvokeCommand(std::ptr::null()) }.unwrap_err();
+        assert_eq!(err.code(), E_POINTER);
+        let _ = S_OK;
     }
 }

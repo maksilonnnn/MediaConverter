@@ -1,14 +1,15 @@
-//! MediaConverter Explorer COM server (`MediaConverterShell.dll`, Plan B).
+//! MediaConverter Explorer classic context-menu COM server (`MediaConverterShell.dll`).
 //!
 //! Exports a minimal per-user in-process COM server:
 //! - `DllGetClassObject` for `SHELL_HANDLER_CLSID`
 //! - `DllCanUnloadNow` (returns `S_OK` only when no objects and no server locks remain)
-//! - `IClassFactory` whose `CreateInstance` returns the root `IExplorerCommand`
+//! - `IClassFactory` whose `CreateInstance` returns the classic context-menu handler
+//!   implementing `IContextMenu` and `IShellExtInit`
 //!
 //! All actual work lives in `mc_win::com_handler`; this crate only provides the
 //! DLL entry points, lifetime accounting and class factory.
 
-use mc_win::com_handler::{create_root_command, live_object_count};
+use mc_win::com_handler::{create_context_menu, live_object_count};
 use mc_win::registry::SHELL_HANDLER_CLSID_U128;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -58,7 +59,7 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         unsafe {
             *ppvobject = std::ptr::null_mut();
         }
-        let root = create_root_command();
+        let root = create_context_menu();
         let hr = unsafe { root.query(riid, ppvobject) };
         hr.ok()
     }
@@ -145,7 +146,8 @@ pub extern "system" fn MediaConverterCanUnloadNow() -> HRESULT {
 mod tests {
     use super::*;
     use windows::Win32::System::Com::IClassFactory;
-    use windows::Win32::UI::Shell::{IEnumExplorerCommand, IExplorerCommand};
+    use windows::Win32::UI::Shell::{IContextMenu, IShellExtInit};
+    use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
     /// These tests inspect process-wide COM object counters, so they must not run
     /// concurrently with each other.
@@ -169,19 +171,36 @@ mod tests {
 
         // DllGetClassObject returned one owned reference.
         let factory: IClassFactory = unsafe { IClassFactory::from_raw(raw) };
-        let root: IExplorerCommand = unsafe { factory.CreateInstance(None::<&IUnknown>) }.unwrap();
+        let handler: IContextMenu = unsafe { factory.CreateInstance(None::<&IUnknown>) }.unwrap();
         assert!(live_object_count() > 0);
         assert_eq!(DllCanUnloadNow(), S_FALSE);
-        assert_eq!(unsafe { root.GetFlags() }.unwrap(), 1);
 
-        // Unsupported IID yields E_NOINTERFACE through QueryInterface.
-        let wrong: windows_core::Result<IEnumExplorerCommand> =
+        // The same COM object supports both classic shell extension interfaces.
+        let shell_init: IShellExtInit = handler.cast().unwrap();
+        drop(shell_init);
+
+        // Requesting an unsupported interface yields E_NOINTERFACE through
+        // QueryInterface. Null menu is rejected defensively.
+        let wrong: windows_core::Result<windows::Win32::System::Com::IDataObject> =
             unsafe { factory.CreateInstance(None::<&IUnknown>) };
         assert!(wrong.is_err());
+        let hr = unsafe { handler.QueryContextMenu(HMENU::default(), 0, 1, 0x7FFF, 0) };
+        assert_eq!(hr, windows::Win32::Foundation::E_INVALIDARG);
+        let popup = unsafe { windows::Win32::UI::WindowsAndMessaging::CreatePopupMenu() }.unwrap();
+        // A freshly created handler has no selected files: QueryContextMenu succeeds
+        // and adds no items (hidden for unsupported/empty selection).
+        let hr = unsafe { handler.QueryContextMenu(popup, 0, 1, 0x7FFF, 0) };
+        assert_eq!(hr, S_OK);
+        let count =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(popup)) };
+        assert_eq!(count, 0);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(popup);
+        }
 
         // Non-null outer is rejected with CLASS_E_NOAGGREGATION.
-        let outer: IUnknown = root.cast().unwrap();
-        let agg: windows_core::Result<IExplorerCommand> =
+        let outer: IUnknown = handler.cast().unwrap();
+        let agg: windows_core::Result<IContextMenu> =
             unsafe { factory.CreateInstance(Some(&outer)) };
         assert!(agg.is_err());
         drop(outer);
@@ -197,60 +216,11 @@ mod tests {
         }
         assert_eq!(server_lock_count(), 0);
 
-        drop(root);
+        drop(handler);
         drop(factory);
         assert_eq!(factory_object_count(), 0);
         assert_eq!(live_object_count(), 0);
         assert_eq!(DllCanUnloadNow(), S_OK);
-    }
-
-    #[test]
-    fn enum_subcommands_next_returns_command_objects() {
-        let _guard = COUNTER_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let factory = create_factory_for_tests();
-        let root: IExplorerCommand = unsafe { factory.CreateInstance(None::<&IUnknown>) }.unwrap();
-        let flags = unsafe { root.GetFlags() }.unwrap();
-        assert_eq!(
-            flags & windows::Win32::UI::Shell::ECF_HASSUBCOMMANDS.0 as u32,
-            windows::Win32::UI::Shell::ECF_HASSUBCOMMANDS.0 as u32
-        );
-        let enumerator = unsafe { root.EnumSubCommands() }.unwrap();
-        let mut batch_commands: [Option<IExplorerCommand>; 4] = std::array::from_fn(|_| None);
-        // 16 entries in total: four full batches of four return S_OK.
-        for batch in 0..4 {
-            let mut fetched = 0u32;
-            let hr = unsafe { enumerator.Next(&mut batch_commands, Some(&mut fetched)) };
-            assert_eq!(hr, S_OK, "batch {batch}");
-            assert_eq!(fetched, 4, "batch {batch}");
-            assert!(batch_commands.iter().all(Option::is_some), "batch {batch}");
-            // The caller owns the returned references and releases them before
-            // reusing the output buffer for the next call.
-            for slot in &mut batch_commands {
-                *slot = None;
-            }
-        }
-        // Exhausted: S_FALSE, zero fetched, output slots untouched.
-        let mut commands: [Option<IExplorerCommand>; 4] = std::array::from_fn(|_| None);
-        let mut fetched = 99u32;
-        let hr = unsafe { enumerator.Next(&mut commands, Some(&mut fetched)) };
-        assert_eq!(hr, S_FALSE);
-        assert_eq!(fetched, 0);
-        assert!(commands.iter().all(Option::is_none));
-        drop(commands);
-        drop(batch_commands);
-        drop(enumerator);
-        drop(root);
-        drop(factory);
-    }
-
-    fn create_factory_for_tests() -> IClassFactory {
-        unsafe {
-            let mut raw: *mut c_void = std::ptr::null_mut();
-            let riid = IClassFactory::IID;
-            let hr = DllGetClassObject(&clsid(), &riid, &mut raw);
-            assert_eq!(hr, S_OK);
-            IClassFactory::from_raw(raw)
-        }
     }
 
     #[test]

@@ -1,13 +1,13 @@
-//! MediaConverter Windows integration library (Plan B COM context-menu handler).
+//! MediaConverter Windows integration library (classic COM context-menu handler).
 //!
 //! Modules:
 //! - [`wide`]: UTF-16 / UTF-8 helpers for Win32 and registry APIs
 //! - [`locale`]: Windows UI language detection
 //! - [`menu`]: shared Explorer menu model derived from `mc_core::formats`
-//! - [`registry`]: per-user HKCU context-menu + COM server registration
+//! - [`registry`]: HKCU context-menu + COM server registration with optional HKLM CLSID fallback
 //! - [`shell`]: `SHChangeNotify`, known folders, Explorer reveal helpers
 //! - [`process`]: job-object-backed process spawning (`ProcessApi`) and `FsOps`
-//! - [`com_handler`]: `IExplorerCommand` / `IEnumExplorerCommand` implementation
+//! - [`com_handler`]: classic `IContextMenu` / `IShellExtInit` implementation
 
 pub mod com_handler;
 pub mod locale;

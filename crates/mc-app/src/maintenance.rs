@@ -1,9 +1,13 @@
 //! Service commands: `--install`, `--repair` and `--uninstall` (spec §5.5, §6.3, §7.2).
 //!
 //! None of these commands creates a window, launches Explorer or requires admin
-//! rights: they only touch `engine-info.json`, the per-user registry keys
-//! (`HKCU\Software\Classes\SystemFileAssociations\.<ext>\shell\MediaConverter` and
-//! `HKCU\Software\Classes\CLSID\{...}\InprocServer32`) and post `SHChangeNotify`.
+//! rights: they touch `engine-info.json`, the per-user registry keys
+//! (`HKCU\Software\Classes\SystemFileAssociations\.<ext>\shellex\ContextMenuHandlers\MediaConverter`,
+//! the legacy `...\.<ext>\shell\MediaConverter` key removed on install/repair, and
+//! `HKCU\Software\Classes\CLSID\{...}\InprocServer32`), optionally mirror the same
+//! CLSID under `HKLM\Software\Classes\CLSID\{...}\InprocServer32` on a best-effort
+//! basis when administrator rights are available (needed when UAC is disabled), and
+//! post `SHChangeNotify`.
 
 use crate::error::AppError;
 use mc_core::engine::{
@@ -206,7 +210,9 @@ mod tests {
     use super::*;
     use mc_core::paths::MemFs;
     use mc_core::runner::{ChildProcess, ProcessApi};
-    use mc_win::registry::{menu_key, RegistryError, CLSID_KEY, INPROC_SERVER_KEY};
+    use mc_win::registry::{
+        legacy_shell_key, menu_key, RegistryError, CLSID_KEY, INPROC_SERVER_KEY,
+    };
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -216,6 +222,7 @@ mod tests {
     #[derive(Default)]
     struct MockRegistry {
         keys: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+        machine_keys: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
     }
 
     fn norm(path: &str) -> String {
@@ -226,12 +233,26 @@ mod tests {
         fn has(&self, path: &str) -> bool {
             self.keys.lock().unwrap().contains_key(&norm(path))
         }
+        fn has_machine(&self, path: &str) -> bool {
+            self.machine_keys.lock().unwrap().contains_key(&norm(path))
+        }
         fn seed_menu(&self, ext: &str) {
             let key = menu_key(ext).unwrap();
+            let legacy = legacy_shell_key(ext).unwrap();
             let mut g = self.keys.lock().unwrap();
             g.entry(norm(&key))
                 .or_default()
+                .insert("".into(), "{7B3E4C1A-5D2F-4A8B-9C6E-1F0A2D3B4C5D}".into());
+            g.entry(norm(&legacy))
+                .or_default()
                 .insert("MUIVerb".into(), "old".into());
+        }
+        fn seed_machine_handler(&self) {
+            let mut g = self.machine_keys.lock().unwrap();
+            g.entry(norm(CLSID_KEY)).or_default();
+            g.entry(norm(INPROC_SERVER_KEY))
+                .or_default()
+                .insert("".into(), r"C:\x\MediaConverterShell.dll".into());
         }
     }
 
@@ -261,6 +282,36 @@ mod tests {
         fn get_sz(&self, path: &str, name: &str) -> Result<Option<String>, RegistryError> {
             Ok(self
                 .keys
+                .lock()
+                .unwrap()
+                .get(&norm(path))
+                .and_then(|m| m.get(name).cloned()))
+        }
+        fn create_machine_key(&self, path: &str) -> Result<(), RegistryError> {
+            self.machine_keys.lock().unwrap().entry(norm(path)).or_default();
+            Ok(())
+        }
+        fn set_machine_sz(&self, path: &str, name: &str, value: &str) -> Result<(), RegistryError> {
+            self.machine_keys
+                .lock()
+                .unwrap()
+                .entry(norm(path))
+                .or_default()
+                .insert(name.to_string(), value.to_string());
+            Ok(())
+        }
+        fn delete_machine_tree(&self, path: &str) -> Result<(), RegistryError> {
+            let key = norm(path);
+            let prefix = format!("{key}\\");
+            self.machine_keys
+                .lock()
+                .unwrap()
+                .retain(|k, _| k != &key && !k.starts_with(&prefix));
+            Ok(())
+        }
+        fn get_machine_sz(&self, path: &str, name: &str) -> Result<Option<String>, RegistryError> {
+            Ok(self
+                .machine_keys
                 .lock()
                 .unwrap()
                 .get(&norm(path))
@@ -376,13 +427,19 @@ mod tests {
         reg.create_key(CLSID_KEY).unwrap();
         reg.create_key(INPROC_SERVER_KEY).unwrap();
         reg.set_sz(INPROC_SERVER_KEY, "", r"C:\x\MediaConverterShell.dll").unwrap();
+        reg.seed_machine_handler();
 
         uninstall(Lang::Ru, &info_path, &deps).unwrap();
         assert!(!reg.has(&menu_key("jpg").unwrap()));
         assert!(!reg.has(&menu_key("oldext").unwrap()));
         assert!(!reg.has(&menu_key("mp4").unwrap()));
+        assert!(!reg.has(&legacy_shell_key("jpg").unwrap()));
+        assert!(!reg.has(&legacy_shell_key("oldext").unwrap()));
+        assert!(!reg.has(&legacy_shell_key("mp4").unwrap()));
         assert!(!reg.has(CLSID_KEY));
         assert!(!reg.has(INPROC_SERVER_KEY));
+        assert!(!reg.has_machine(CLSID_KEY));
+        assert!(!reg.has_machine(INPROC_SERVER_KEY));
         assert!(!info_path.exists());
         assert_eq!(notified.load(Ordering::SeqCst), 1);
 

@@ -1,6 +1,6 @@
 //! Explorer menu model built from the single format table in `mc-core`.
 //!
-//! The COM handler (Plan B) uses the same model: the root command title, the
+//! The classic COM handler uses the same model: the root command title, the
 //! list of format subcommands and the "With settings…" action.
 
 use mc_core::formats::{

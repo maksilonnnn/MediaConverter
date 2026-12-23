@@ -1,6 +1,6 @@
 # MediaConverter
 
-Конвертер изображений, видео и аудио для Windows 10/11 x64. Приложение per-user: установка и работа не требуют прав администратора и доступа в интернет. В комплект входят `MediaConverter.exe`, COM-обработчик контекстного меню `MediaConverterShell.dll` и закреплённый движок FFmpeg (`engine\ffmpeg.exe`, `engine\ffprobe.exe`), целостность которого проверяется по SHA-256 из `engine.lock.json`.
+Конвертер изображений, видео и аудио для Windows 10/11 x64. Приложение per-user: установка и работа не требуют прав администратора и доступа в интернет (необязательный HKLM-фолбэк CLSID для систем с выключенным UAC создаётся только при наличии прав). В комплект входят `MediaConverter.exe`, COM-обработчик контекстного меню `MediaConverterShell.dll` и закреплённый движок FFmpeg (`engine\ffmpeg.exe`, `engine\ffprobe.exe`), целостность которого проверяется по SHA-256 из `engine.lock.json`.
 
 ## Возможности
 
@@ -9,13 +9,13 @@
 - Все аудиодорожки видео сохраняются: в видеоконтейнерах — внутри файла, при извлечении звука — отдельный файл на дорожку (`clip (audio 1).mp3`, …).
 - Субтитры: в MKV встраиваются в контейнер без создания txt; при конвертации в MP4 текстовые субтитры сохраняются в один общий `<имя>-subtitles.txt` (UTF-8 с BOM, CRLF), графические пропускаются с предупреждением; остальные цели субтитры не сохраняют.
 - Два режима в контекстном меню: быстрое преобразование в выбранный формат и «С настройками…» (диалог).
-- Контекстное меню — COM-обработчик `IExplorerCommand` (`MediaConverterShell.dll`), регистрация только в `HKCU` для 39 расширений.
+- Контекстное меню — классический COM-обработчик `IContextMenu`/`IShellExtInit` (`MediaConverterShell.dll`): ключи `shellex\ContextMenuHandlers\MediaConverter` в `HKCU` для 39 расширений, `CLSID` в `HKCU` и необязательный HKLM-фолбэк при наличии прав администратора.
 - Служебные команды: `--install`, `--uninstall`, `--repair`, `--version`, `--help`.
 
 ## Требования
 
 - Windows 10 или Windows 11 x64.
-- Права администратора не нужны: меню и COM-сервер регистрируются в `HKCU`.
+- Права администратора не нужны: меню и COM-сервер регистрируются в `HKCU`. Если в системе выключен UAC (`EnableLUA=0`), Проводник игнорирует per-user COM-регистрацию; в этом случае однократно запустите `MediaConverter.exe --install` (или `--repair`) с правами администратора — тот же `CLSID` дополнительно, best-effort, регистрируется в `HKLM` (при обычном запуске без прав этот шаг пропускается).
 - Отдельно ставить FFmpeg не нужно — используется встроенная закреплённая сборка FFmpeg 9.1 (gyan.dev essentials), внешний FFmpeg из `PATH` только диагностируется и не подменяет встроенный.
 - **Windows 11:** поддерживается только классическое контекстное меню — «Показать дополнительные параметры» (Show more options) или `Shift+F10`. В новом современном меню Windows 11 пунктов MediaConverter нет (см. `SPECIFICATION.md` §1.3, §5.4).
 
@@ -42,7 +42,7 @@ cargo build --release --workspace
 MediaConverter.exe --install
 ```
 
-Что произойдёт: проверка движка с полной SHA-256 верификацией, запись `%LOCALAPPDATA%\MediaConverter\engine-info.json` (`first_launch_pending=true`), создание ключей `HKCU\Software\Classes\SystemFileAssociations\.<расширение>\shell\MediaConverter` (например, `.jpg`) для всех 39 расширений (`MUIVerb=Конвертировать` / `Convert`, `ExplorerCommandHandler={7B3E4C1A-5D2F-4A8B-9C6E-1F0A2D3B4C5D}`, `MultiSelectModel=Player`), регистрация COM-сервера `HKCU\Software\Classes\CLSID\{7B3E4C1A-5D2F-4A8B-9C6E-1F0A2D3B4C5D}\InprocServer32` (путь к `MediaConverterShell.dll`, `ThreadingModel=Apartment`) и `SHChangeNotify`.
+Что произойдёт: проверка движка с полной SHA-256 верификацией, запись `%LOCALAPPDATA%\MediaConverter\engine-info.json` (`first_launch_pending=true`), создание ключей `HKCU\Software\Classes\SystemFileAssociations\.<расширение>\shellex\ContextMenuHandlers\MediaConverter` для всех 39 расширений (значение по умолчанию — `{7B3E4C1A-5D2F-4A8B-9C6E-1F0A2D3B4C5D}`), регистрация COM-сервера `HKCU\Software\Classes\CLSID\{7B3E4C1A-5D2F-4A8B-9C6E-1F0A2D3B4C5D}\InprocServer32` (путь к `MediaConverterShell.dll`, `ThreadingModel=Apartment`), а при наличии прав администратора — зеркалирование того же `CLSID` в `HKLM\Software\Classes\CLSID\{7B3E4C1A-5D2F-4A8B-9C6E-1F0A2D3B4C5D}\InprocServer32`; затем `SHChangeNotify`. Старые ключи `...\<расширение>\shell\MediaConverter` удаляются.
 
 После установки:
 
@@ -50,7 +50,7 @@ MediaConverter.exe --install
 - **Windows 11:** ПКМ → «Показать дополнительные параметры» (Show more options) → «Конвертировать». В новом меню Windows 11 пункта нет by design.
 - Если меню не появилось сразу — нажмите `F5` или перезапустите Explorer: кэш меню может жить дольше процесса.
 
-Перерегистрация меню и полная проверка движка: `MediaConverter.exe --repair`. Удаление ключей меню, COM-сервера и `engine-info.json`: `MediaConverter.exe --uninstall` (логи при этом остаются; идемпотентно).
+Перерегистрация меню и полная проверка движка: `MediaConverter.exe --repair`. Удаление ключей меню и COM-сервера в `HKCU`, HKLM-фолбэка (best-effort, при наличии прав) и `engine-info.json`: `MediaConverter.exe --uninstall` (логи при этом остаются; идемпотентно).
 
 ## Использование
 
@@ -93,7 +93,7 @@ MediaConverter.exe --help
 - `crates/mc-app` — CLI, сценарий конвертации, `--install/--uninstall/--repair`, логирование.
 - `crates/mc-ui` — egui/eframe: окно прогресса и диалог настроек.
 - `crates/mc-win` — реестр, COM-обработчик меню, процессы/job objects, пути Windows, локаль.
-- `crates/mc-shell` — DLL: `DllGetClassObject`/`DllCanUnloadNow` для COM-обработчика (план B).
+- `crates/mc-shell` — DLL: `DllGetClassObject`/`DllCanUnloadNow` для классического COM-обработчика `IContextMenu`/`IShellExtInit` (с реализацией в `mc-win::com_handler`).
 - `assets/fonts` — PT Sans и `OFL.txt` (встраивается в exe).
 - `engine.lock.json` — SHA-256/размеры закреплённого FFmpeg и обязательные кодеры/муксеры/фильтры.
 - `app/`, `vendor/ffmpeg/` — локальные каталоги со сборками и бинарниками движка, в git не входят (`.gitignore`).
