@@ -25,7 +25,10 @@ use mc_core::probe::{format_probe_error, probe_error_kind, probe_file, ProbeErro
 use mc_core::queue::{run_batch, BatchSummary, FileFailure, QueueContext, QueueEvent};
 use mc_core::runner::{CancelFlag, ProcessApi};
 use mc_core::APP_VERSION;
-use mc_ui::app::{EventSender, InitialScreen, ProgressEvent, ProgressRunner, StartConversion};
+use mc_ui::app::{
+    EventSender, InitialScreen, PreparedSettings, ProgressEvent, ProgressRunner,
+    SettingsPrepareRunner, SettingsPrepareSender, StartConversion,
+};
 use mc_ui::settings_view::SettingsInit;
 use mc_win::process::{WinFs, WinProcessApi};
 use mc_win::registry::{is_shell_handler_registered, register_all_with, RegistryBackend, WinRegistry};
@@ -430,7 +433,7 @@ fn run_fast_no_ui(
         files,
         Some(&engine.exe_dir),
         &cancel,
-        &mut |done, total, path| {
+        &|done, total, path| {
             log::info!("preparing file {}/{}: {}", done + 1, total, path.display());
         },
     );
@@ -592,61 +595,147 @@ fn internal_failure_summary(total_files: usize, detail: &str) -> BatchSummary {
     }
 }
 
-/// Probes every file with `ffprobe`; probe failures become `FailureKind` entries so
-/// the batch keeps going. `progress(done, total, path)` is called before each probe.
+/// Probes every file with `ffprobe` in parallel (contiguous chunks, at most
+/// `min(available_parallelism(), 8)` workers) while preserving input order in the
+/// returned vector; probe failures become `FailureKind` entries so the batch keeps
+/// going. `progress(index, total, path)` is invoked from worker threads before each
+/// probe; cancellation is checked before every file.
 fn probe_all(
     api: &dyn ProcessApi,
     ffprobe: &Path,
     files: &[PathBuf],
     cwd: Option<&Path>,
     cancel: &CancelFlag,
-    progress: &mut dyn FnMut(usize, usize, &Path),
+    progress: &(dyn Fn(usize, usize, &Path) + Sync),
 ) -> Vec<ProbedFile> {
     let total = files.len();
-    let mut probed = Vec::with_capacity(total);
-    for (i, path) in files.iter().enumerate() {
-        if cancel.is_cancelled() {
-            probed.push(ProbedFile {
-                path: path.clone(),
-                result: Err(FailureKind::Cancelled),
-            });
-            continue;
-        }
-        progress(i, total, path);
-        let result = match probe_file(api, ffprobe, path, cwd, cancel) {
-            Ok(info) => {
-                log::info!(
-                    "probed {}/{}: {} (duration_ms={:?}, video={}, audio_tracks={}, text_subs={}, graphic_subs={})",
-                    i + 1,
-                    total,
-                    path.display(),
-                    info.duration_ms,
-                    info.has_video(),
-                    info.audio_count(),
-                    info.text_subtitles().len(),
-                    info.graphic_subtitle_count()
-                );
-                Ok(info)
-            }
-            Err(err) => {
-                if matches!(err, ProbeError::Cancelled) {
-                    log::info!("probing cancelled for {}", path.display());
-                } else {
-                    log::warn!(
-                        "ffprobe failed for {}: {}",
-                        path.display(),
-                        format_probe_error(&err)
-                    );
-                }
-                Err(probe_error_kind(&err))
-            }
-        };
-        probed.push(ProbedFile {
-            path: path.clone(),
-            result,
-        });
+    if total == 0 {
+        log::info!("probing took 0 ms for 0 files");
+        return Vec::new();
     }
+    let started = std::time::Instant::now();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(total);
+    log::info!("probing {total} file(s) with {workers} worker(s)");
+    let probed = if workers <= 1 {
+        probe_range(api, ffprobe, files, 0, total, cwd, cancel, progress)
+    } else {
+        let chunk = total.div_ceil(workers);
+        let ranges: Vec<(usize, usize)> = (0..workers)
+            .map(|w| (w * chunk, ((w + 1) * chunk).min(total)))
+            .filter(|(start, end)| start < end)
+            .collect();
+        let mut parts: Vec<Vec<ProbedFile>> = Vec::with_capacity(ranges.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .map(|&(start, end)| {
+                    scope.spawn(move || {
+                        probe_range(api, ffprobe, files, start, end, cwd, cancel, progress)
+                    })
+                })
+                .collect();
+            for (handle, &(start, end)) in handles.into_iter().zip(ranges.iter()) {
+                match handle.join() {
+                    Ok(part) => parts.push(part),
+                    Err(_) => {
+                        log::error!(
+                            "probing worker panicked; marking files {}..{} unreadable",
+                            start,
+                            end
+                        );
+                        parts.push(
+                            files[start..end]
+                                .iter()
+                                .map(|path| ProbedFile {
+                                    path: path.clone(),
+                                    result: Err(FailureKind::Unreadable),
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        });
+        parts.into_iter().flatten().collect()
+    };
+    log::info!(
+        "probing took {} ms for {} files",
+        started.elapsed().as_millis(),
+        total
+    );
     probed
+}
+
+fn probe_range(
+    api: &dyn ProcessApi,
+    ffprobe: &Path,
+    files: &[PathBuf],
+    start: usize,
+    end: usize,
+    cwd: Option<&Path>,
+    cancel: &CancelFlag,
+    progress: &(dyn Fn(usize, usize, &Path) + Sync),
+) -> Vec<ProbedFile> {
+    let total = files.len();
+    (start..end)
+        .map(|i| probe_one(api, ffprobe, &files[i], i, total, cwd, cancel, progress))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_one(
+    api: &dyn ProcessApi,
+    ffprobe: &Path,
+    path: &Path,
+    index: usize,
+    total: usize,
+    cwd: Option<&Path>,
+    cancel: &CancelFlag,
+    progress: &(dyn Fn(usize, usize, &Path) + Sync),
+) -> ProbedFile {
+    if cancel.is_cancelled() {
+        return ProbedFile {
+            path: path.to_path_buf(),
+            result: Err(FailureKind::Cancelled),
+        };
+    }
+    progress(index, total, path);
+    let result = match probe_file(api, ffprobe, path, cwd, cancel) {
+        Ok(info) => {
+            log::info!(
+                "probed {}/{}: {} (duration_ms={:?}, video={}, audio_tracks={}, text_subs={}, graphic_subs={})",
+                index + 1,
+                total,
+                path.display(),
+                info.duration_ms,
+                info.has_video(),
+                info.audio_count(),
+                info.text_subtitles().len(),
+                info.graphic_subtitle_count()
+            );
+            Ok(info)
+        }
+        Err(err) => {
+            if matches!(err, ProbeError::Cancelled) {
+                log::info!("probing cancelled for {}", path.display());
+            } else {
+                log::warn!(
+                    "ffprobe failed for {}: {}",
+                    path.display(),
+                    format_probe_error(&err)
+                );
+            }
+            Err(probe_error_kind(&err))
+        }
+    };
+    ProbedFile {
+        path: path.to_path_buf(),
+        result,
+    }
 }
 
 fn log_plan(plan: &BatchPlan) {
@@ -715,7 +804,7 @@ fn make_retry_closure(
             &paths,
             Some(&rp.work_dir),
             &cancel,
-            &mut |done, total, path| {
+            &|done, total, path| {
                 tx.send(ProgressEvent::Preparing {
                     done,
                     total,
@@ -766,7 +855,7 @@ fn make_runner_probe_first(
             &run_files,
             Some(&run_rp.work_dir),
             &cancel,
-            &mut |done, total, path| {
+            &|done, total, path| {
                 tx.send(ProgressEvent::Preparing {
                     done,
                     total,
@@ -878,6 +967,13 @@ fn run_settings(
     files: &[PathBuf],
 ) -> Result<i32, AppError> {
     let validated = validate_input_files(files, None).map_err(|e| input_app_error(lang, e))?;
+    let targets = allowed_targets_for_ext(&validated.ext);
+    if targets.is_empty() {
+        let name = validated.ext.clone();
+        let msg = trf(lang, "err.unsupported_ext", &[("name", &name)]);
+        return Err(AppError::new(3, msg)
+            .with_detail(format!("no allowed targets for extension {name}")));
+    }
     let api = WinProcessApi;
     let fs = WinFs::new();
     let reg = WinRegistry::new();
@@ -891,69 +987,71 @@ fn run_settings(
         validated.files.len()
     );
 
-    let cancel = CancelFlag::new();
-    let probed = Arc::new(probe_all(
-        &api,
-        &engine.ffprobe,
-        &validated.files,
-        Some(&engine.exe_dir),
-        &cancel,
-        &mut |done, total, path| {
-            log::info!("preparing file {}/{}: {}", done + 1, total, path.display());
-        },
-    ));
-    let targets = allowed_targets_for_ext(&validated.ext);
-    if targets.is_empty() {
-        let name = validated.ext.clone();
-        let msg = trf(lang, "err.unsupported_ext", &[("name", &name)]);
-        return Err(AppError::new(3, msg)
-            .with_detail(format!("no allowed targets for extension {name}")));
-    }
-    let track_choices = audio_track_choices(probed.as_slice());
-    let max_tracks = max_audio_tracks(probed.as_slice());
-
-    let preview_probed = probed.clone();
-    let preview = Arc::new(move |opts: &ConversionOptions| {
-        match preview_batch(preview_probed.as_slice(), opts, &WinFs::new()) {
-            Ok(entries) => entries,
-            Err(e) => {
-                log::warn!("could not build preview for the settings dialog: {e}");
-                Vec::new()
-            }
-        }
-    });
-    let init = SettingsInit {
-        lang,
-        source_type: validated.source_type,
-        files: validated.files.clone(),
-        targets,
-        track_choices,
-        max_audio_tracks: max_tracks,
-        preview,
-    };
-
     let rp = make_runner_paths(&engine);
     let fallback = fallback_output_dir(&validated.files, paths);
-    let probed_for_convert = probed.clone();
-    let on_convert: StartConversion = Arc::new(move |opts| {
-        make_runner_with_probed(
-            lang,
-            rp.clone(),
-            opts,
-            (*probed_for_convert).clone(),
-            fallback.clone(),
-        )
-    });
+    let source_type = validated.source_type;
+    let files_owned = validated.files;
+    let total_files = files_owned.len();
+    let run = Box::new(
+        move |cancel: CancelFlag, sender: SettingsPrepareSender| -> Option<PreparedSettings> {
+            let api = WinProcessApi;
+            let probed = Arc::new(probe_all(
+                &api,
+                &rp.ffprobe,
+                &files_owned,
+                Some(&rp.work_dir),
+                &cancel,
+                &|done, total, path| {
+                    log::info!("preparing file {}/{}: {}", done + 1, total, path.display());
+                    sender.preparing(done, total, file_name_string(path));
+                },
+            ));
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let track_choices = audio_track_choices(probed.as_slice());
+            let max_tracks = max_audio_tracks(probed.as_slice());
+
+            let preview_probed = probed.clone();
+            let preview = Arc::new(move |opts: &ConversionOptions| {
+                match preview_batch(preview_probed.as_slice(), opts, &WinFs::new()) {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        log::warn!("could not build preview for the settings dialog: {e}");
+                        Vec::new()
+                    }
+                }
+            });
+            let init = SettingsInit {
+                lang,
+                source_type,
+                files: files_owned.clone(),
+                targets,
+                track_choices,
+                max_audio_tracks: max_tracks,
+                preview,
+            };
+
+            let rp_for_convert = rp.clone();
+            let fallback_for_convert = fallback.clone();
+            let probed_for_convert = probed.clone();
+            let on_convert: StartConversion = Arc::new(move |opts| {
+                make_runner_with_probed(
+                    lang,
+                    rp_for_convert.clone(),
+                    opts,
+                    (*probed_for_convert).clone(),
+                    fallback_for_convert.clone(),
+                )
+            });
+            Some(PreparedSettings { init, on_convert })
+        },
+    );
 
     let _mutex = console::acquire_app_mutex();
-    let outcome = mc_ui::app::run(
-        InitialScreen::Settings {
-            init,
-            on_convert,
-        },
-        lang,
-    )
-    .map_err(|e| ui_start_error(lang, e))?;
+    let runner = SettingsPrepareRunner { total_files, run };
+    let outcome = mc_ui::app::run(InitialScreen::SettingsPrepare(runner), lang)
+        .map_err(|e| ui_start_error(lang, e))?;
     let code = outcome.exit_code.unwrap_or(6);
     log::info!("settings session finished: exit_code={code}");
     Ok(code)
@@ -1237,5 +1335,95 @@ mod tests {
         assert_eq!(std::fs::read(&info_path).unwrap(), before);
         let after = read_engine_info(&info_path).unwrap();
         assert_eq!(after, info);
+    }
+
+    struct SlowFailProcess;
+
+    impl ProcessApi for SlowFailProcess {
+        fn spawn(
+            &self,
+            _program: &Path,
+            args: &[std::ffi::OsString],
+            _cwd: Option<&Path>,
+        ) -> std::io::Result<Box<dyn mc_core::runner::ChildProcess>> {
+            let stem = args
+                .last()
+                .and_then(|a| Path::new(a).file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let index: u64 = stem.trim_start_matches("file").parse().unwrap_or(0);
+            std::thread::sleep(std::time::Duration::from_millis((10 - index.min(10)) * 4));
+            Err(std::io::Error::other("fake ffprobe failure"))
+        }
+    }
+
+    #[test]
+    fn parallel_probing_preserves_input_order_and_reports_all_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (0..10)
+            .map(|i| dir.path().join(format!("file{i}.jpg")))
+            .collect();
+        let cancel = CancelFlag::new();
+        let seen = Mutex::new(Vec::new());
+        let probed = probe_all(
+            &SlowFailProcess,
+            Path::new("ffprobe.exe"),
+            &files,
+            None,
+            &cancel,
+            &|done, total, path| {
+                seen.lock().unwrap().push((done, total, path.to_path_buf()));
+            },
+        );
+        assert_eq!(probed.len(), files.len());
+        for (i, item) in probed.iter().enumerate() {
+            assert_eq!(item.path, files[i]);
+            assert_eq!(item.result, Err(FailureKind::ProbeFailed));
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), files.len());
+        assert!(seen.iter().all(|(_, total, _)| *total == files.len()));
+        let mut indices: Vec<usize> = seen.iter().map(|(done, _, _)| *done).collect();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..files.len()).collect::<Vec<_>>());
+    }
+
+    struct CountingApi(AtomicUsize);
+
+    impl ProcessApi for CountingApi {
+        fn spawn(
+            &self,
+            _program: &Path,
+            _args: &[std::ffi::OsString],
+            _cwd: Option<&Path>,
+        ) -> std::io::Result<Box<dyn mc_core::runner::ChildProcess>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("must not spawn after cancellation"))
+        }
+    }
+
+    #[test]
+    fn parallel_probing_checks_cancellation_before_each_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (0..6)
+            .map(|i| dir.path().join(format!("file{i}.jpg")))
+            .collect();
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let api = CountingApi(AtomicUsize::new(0));
+        let probed = probe_all(
+            &api,
+            Path::new("ffprobe.exe"),
+            &files,
+            None,
+            &cancel,
+            &|_done, _total, _path| {},
+        );
+        assert_eq!(api.0.load(Ordering::SeqCst), 0);
+        assert_eq!(probed.len(), files.len());
+        for (i, item) in probed.iter().enumerate() {
+            assert_eq!(item.path, files[i]);
+            assert_eq!(item.result, Err(FailureKind::Cancelled));
+        }
     }
 }
