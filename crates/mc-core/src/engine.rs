@@ -519,6 +519,52 @@ pub fn cache_allows_fast_check(info: &EngineInfo) -> bool {
     info.capabilities_ok && !info.first_launch_pending && info.schema == ENGINE_INFO_SCHEMA
 }
 
+/// Attempts to reuse a cached, successful engine verification without spawning any
+/// subprocesses or hashing binaries.
+///
+/// The cached record is accepted only when it allows the fast check (successful
+/// capabilities, schema match, not first launch) and every locked binary still has the
+/// same size, modification time and expected digest. Any mismatch or missing data returns
+/// `None` so the caller can fall back to the full [`probe_engine`] path.
+pub fn fast_probe_from_cache(
+    exe_dir: &Path,
+    lock: &EngineLock,
+    cached: Option<&EngineInfo>,
+) -> Option<EngineProbeResult> {
+    let info = cached?;
+    if !cache_allows_fast_check(info) || info.files.is_empty() || info.ffmpeg_version.is_empty() {
+        return None;
+    }
+    let (ffmpeg_path, ffprobe_path) = engine_binary_paths(exe_dir);
+    for path in [&ffmpeg_path, &ffprobe_path] {
+        if !path.is_file() {
+            return None;
+        }
+    }
+    for (name, expected) in &lock.files {
+        let entry = info.files.get(name)?;
+        if entry.size != expected.size
+            || !entry.sha256.eq_ignore_ascii_case(&expected.sha256)
+        {
+            return None;
+        }
+        let path = exe_dir.join("engine").join(name);
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() != entry.size || modified_ms(&meta) != entry.modified_ms {
+            return None;
+        }
+    }
+    Some(EngineProbeResult {
+        ffmpeg_path,
+        ffprobe_path,
+        ffmpeg_version_line: info.ffmpeg_version.clone(),
+        ffprobe_version_line: info.ffmpeg_version.clone(),
+        files: info.files.clone(),
+        capabilities_ok: true,
+        full_hash_performed: false,
+    })
+}
+
 /// Detects an external FFmpeg installation for diagnostics only (PATH + common folders).
 /// The bundled engine is never replaced by it.
 pub fn detect_external_ffmpeg(
@@ -664,5 +710,68 @@ mod tests {
         let mut ready = back.clone();
         ready.first_launch_pending = false;
         assert!(cache_allows_fast_check(&ready));
+    }
+
+    #[test]
+    fn fast_probe_reuses_valid_cache_and_rejects_stale_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        let ffmpeg = engine_dir.join("ffmpeg.exe");
+        let ffprobe = engine_dir.join("ffprobe.exe");
+        std::fs::write(&ffmpeg, b"fake ffmpeg binary").unwrap();
+        std::fs::write(&ffprobe, b"fake ffprobe binary").unwrap();
+        let mut files = BTreeMap::new();
+        for (name, path) in [("ffmpeg.exe", &ffmpeg), ("ffprobe.exe", &ffprobe)] {
+            let (sha, size) = sha256_file(path).unwrap();
+            files.insert(name.to_string(), LockFile { sha256: sha, size });
+        }
+        let lock = EngineLock {
+            schema: 1,
+            ffmpeg_version: "9.1".into(),
+            version_major_minor: "9.1".into(),
+            build_date: String::new(),
+            source_url: String::new(),
+            source_commit: String::new(),
+            license: String::new(),
+            archive: LockArchive { name: String::new(), sha256: String::new(), size: 0 },
+            files: files.clone(),
+            required: RequiredCapabilities::default(),
+        };
+        let mut info = EngineInfo::default();
+        info.capabilities_ok = true;
+        info.first_launch_pending = false;
+        info.ffmpeg_version = "ffmpeg version 9.1-test".into();
+        for (name, path) in [("ffmpeg.exe", &ffmpeg), ("ffprobe.exe", &ffprobe)] {
+            let meta = std::fs::metadata(path).unwrap();
+            let expected = files.get(name).unwrap();
+            info.files.insert(
+                name.to_string(),
+                CachedFile {
+                    sha256: expected.sha256.clone(),
+                    size: expected.size,
+                    modified_ms: modified_ms(&meta),
+                },
+            );
+        }
+        let probe = fast_probe_from_cache(dir.path(), &lock, Some(&info)).unwrap();
+        assert!(!probe.full_hash_performed);
+        assert_eq!(probe.ffmpeg_path, ffmpeg);
+        assert_eq!(probe.ffprobe_path, ffprobe);
+
+        let mut pending = info.clone();
+        pending.first_launch_pending = true;
+        assert!(fast_probe_from_cache(dir.path(), &lock, Some(&pending)).is_none());
+
+        let mut bad_hash = info.clone();
+        bad_hash.files.get_mut("ffmpeg.exe").unwrap().sha256 = "00".repeat(32);
+        assert!(fast_probe_from_cache(dir.path(), &lock, Some(&bad_hash)).is_none());
+
+        let mut changed_size = info.clone();
+        changed_size.files.get_mut("ffprobe.exe").unwrap().size += 1;
+        assert!(fast_probe_from_cache(dir.path(), &lock, Some(&changed_size)).is_none());
+
+        std::fs::write(&ffprobe, b"changed size now").unwrap();
+        assert!(fast_probe_from_cache(dir.path(), &lock, Some(&info)).is_none());
     }
 }

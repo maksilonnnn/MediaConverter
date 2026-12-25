@@ -7,7 +7,7 @@ use crate::error::AppError;
 use crate::logging;
 use crate::maintenance::ServiceDeps;
 use mc_core::engine::{
-    cache_allows_fast_check, detect_external_ffmpeg, load_engine_lock, menu_lang_code, probe_engine,
+    cache_allows_fast_check, fast_probe_from_cache, load_engine_lock, menu_lang_code, probe_engine,
     read_engine_info, write_engine_info, EngineError,
 };
 use mc_core::error::{localize_failure, FailureKind};
@@ -236,34 +236,48 @@ pub struct EngineSetup {
 /// Verifies the bundled engine (with the `engine-info.json` cache and
 /// `first_launch_pending` rules), re-registers the context menu when the menu
 /// language/install path changed or the COM registration is missing (errors are
-/// only logged), and rewrites `engine-info.json` with the verification result.
+/// only logged), and rewrites `engine-info.json` only when its content changes.
+///
+/// A valid cache is reused without spawning any engine-check process or hashing
+/// binaries. External FFmpeg detection is diagnostic and runs only in `--install` /
+/// `--repair` maintenance commands, never in the conversion fast path.
 pub fn verify_engine_for_conversion(
     lang: Lang,
     exe_path: &Path,
     engine_info_path: &Path,
     deps: &ServiceDeps<'_>,
 ) -> Result<EngineSetup, AppError> {
+    let started = std::time::Instant::now();
     let exe_dir = exe_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let lock = load_engine_lock(&exe_dir).map_err(|e| engine_app_error(lang, &e))?;
     let cached = read_engine_info(engine_info_path);
-    let force_full = match &cached {
-        Some(info) => {
-            info.first_launch_pending || !cache_allows_fast_check(info) || info.files.is_empty()
+    let (probe, fast_hit) = match fast_probe_from_cache(&exe_dir, &lock, cached.as_ref()) {
+        Some(probe) => (probe, true),
+        None => {
+            let force_full = match &cached {
+                Some(info) => {
+                    info.first_launch_pending
+                        || !cache_allows_fast_check(info)
+                        || info.files.is_empty()
+                }
+                None => true,
+            };
+            let probe = probe_engine(deps.api, &exe_dir, &lock, cached.as_ref(), force_full)
+                .map_err(|e| engine_app_error(lang, &e))?;
+            (probe, false)
         }
-        None => true,
     };
-    let probe = probe_engine(deps.api, &exe_dir, &lock, cached.as_ref(), force_full)
-        .map_err(|e| engine_app_error(lang, &e))?;
     log::info!(
-        "engine check ok: \"{}\" capabilities_ok={} full_sha256={}",
+        "engine check ok: \"{}\" capabilities_ok={} full_sha256={} fast_cache={}",
         probe.ffmpeg_version_line,
         probe.capabilities_ok,
-        probe.full_hash_performed
+        probe.full_hash_performed,
+        fast_hit
     );
-    let external = detect_external_ffmpeg(deps.api, &probe.ffmpeg_path, deps.path_env, &[]);
+    log::info!("engine check took {} ms", started.elapsed().as_millis());
 
     let dll_path = exe_dir.join("MediaConverterShell.dll");
     let want_lang = menu_lang_code(lang);
@@ -310,21 +324,24 @@ pub fn verify_engine_for_conversion(
         }
     }
 
-    let mut info = cached.unwrap_or_default();
+    let mut info = cached.clone().unwrap_or_default();
     info.menu_lang = menu_lang;
     info.exe_path = exe_str;
     info.registered_extensions = registered;
-    let verified_at = logging::now_iso8601_local();
-    info.apply_probe(&probe, APP_VERSION, &verified_at, false);
-    info.external_ffmpeg = external;
-    write_engine_info(deps.fs, engine_info_path, &info).map_err(|e| {
-        log::error!(
-            "could not write engine-info.json ({}): {e}",
-            engine_info_path.display()
-        );
-        AppError::new(1, tr(lang, "err.service_fs"))
-            .with_detail(format!("write {}: {e}", engine_info_path.display()))
-    })?;
+    if !fast_hit {
+        let verified_at = logging::now_iso8601_local();
+        info.apply_probe(&probe, APP_VERSION, &verified_at, false);
+    }
+    if cached.as_ref() != Some(&info) {
+        write_engine_info(deps.fs, engine_info_path, &info).map_err(|e| {
+            log::error!(
+                "could not write engine-info.json ({}): {e}",
+                engine_info_path.display()
+            );
+            AppError::new(1, tr(lang, "err.service_fs"))
+                .with_detail(format!("write {}: {e}", engine_info_path.display()))
+        })?;
+    }
 
     Ok(EngineSetup {
         exe_dir,
@@ -945,6 +962,7 @@ fn run_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn touch(dir: &Path, name: &str) -> PathBuf {
         let p = dir.join(name);
@@ -1058,5 +1076,166 @@ mod tests {
         assert!(e.message(Lang::En).contains("matches the source"));
         let e = InputError::MixedFamilies;
         assert!(e.message(Lang::En).contains("different format families"));
+    }
+
+    struct CountingProcess(AtomicUsize);
+
+    impl ProcessApi for CountingProcess {
+        fn spawn(
+            &self,
+            _program: &Path,
+            _args: &[std::ffi::OsString],
+            _cwd: Option<&Path>,
+        ) -> std::io::Result<Box<dyn mc_core::runner::ChildProcess>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("engine fast path must not spawn"))
+        }
+    }
+
+    struct RegisteredRegistry {
+        dll: String,
+    }
+
+    impl RegistryBackend for RegisteredRegistry {
+        fn create_key(&self, _path: &str) -> Result<(), mc_win::registry::RegistryError> {
+            Ok(())
+        }
+        fn set_sz(&self, _path: &str, _name: &str, _value: &str) -> Result<(), mc_win::registry::RegistryError> {
+            Ok(())
+        }
+        fn delete_tree(&self, _path: &str) -> Result<(), mc_win::registry::RegistryError> {
+            Ok(())
+        }
+        fn get_sz(&self, path: &str, name: &str) -> Result<Option<String>, mc_win::registry::RegistryError> {
+            if path == mc_win::registry::INPROC_SERVER_KEY {
+                return Ok(match name {
+                    "" => Some(self.dll.clone()),
+                    "ThreadingModel" => Some("Apartment".to_string()),
+                    _ => None,
+                });
+            }
+            let is_menu = mc_core::formats::EXTENSIONS
+                .iter()
+                .any(|e| mc_win::registry::menu_key(e.ext).as_deref() == Some(path));
+            if name.is_empty() && is_menu {
+                return Ok(Some(mc_win::registry::SHELL_HANDLER_CLSID.to_string()));
+            }
+            Ok(None)
+        }
+        fn create_machine_key(&self, _path: &str) -> Result<(), mc_win::registry::RegistryError> {
+            Ok(())
+        }
+        fn set_machine_sz(&self, _path: &str, _name: &str, _value: &str) -> Result<(), mc_win::registry::RegistryError> {
+            Ok(())
+        }
+        fn delete_machine_tree(&self, _path: &str) -> Result<(), mc_win::registry::RegistryError> {
+            Ok(())
+        }
+        fn get_machine_sz(&self, _path: &str, _name: &str) -> Result<Option<String>, mc_win::registry::RegistryError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn engine_fast_path_uses_cache_without_processes_or_rewrite() {
+        use mc_core::engine::{
+            all_supported_extensions, sha256_file, CachedFile, EngineInfo, ExternalFfmpeg,
+            LockArchive, LockFile, RequiredCapabilities, ENGINE_INFO_SCHEMA,
+        };
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path();
+        let exe_path = exe_dir.join("MediaConverter.exe");
+        std::fs::write(&exe_path, b"stub").unwrap();
+        let engine_dir = exe_dir.join("engine");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        let ffmpeg = engine_dir.join("ffmpeg.exe");
+        let ffprobe = engine_dir.join("ffprobe.exe");
+        std::fs::write(&ffmpeg, b"fake ffmpeg binary").unwrap();
+        std::fs::write(&ffprobe, b"fake ffprobe binary").unwrap();
+
+        let mut lock_files = BTreeMap::new();
+        let mut cached_files = BTreeMap::new();
+        for (name, path) in [("ffmpeg.exe", &ffmpeg), ("ffprobe.exe", &ffprobe)] {
+            let (sha, size) = sha256_file(path).unwrap();
+            lock_files.insert(name.to_string(), LockFile { sha256: sha.clone(), size });
+            let modified_ms = std::fs::metadata(path)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            cached_files.insert(
+                name.to_string(),
+                CachedFile { sha256: sha, size, modified_ms },
+            );
+        }
+        let lock = mc_core::engine::EngineLock {
+            schema: 1,
+            ffmpeg_version: "9.1".into(),
+            version_major_minor: "9.1".into(),
+            build_date: String::new(),
+            source_url: String::new(),
+            source_commit: String::new(),
+            license: String::new(),
+            archive: LockArchive { name: String::new(), sha256: String::new(), size: 0 },
+            files: lock_files,
+            required: RequiredCapabilities::default(),
+        };
+        std::fs::write(
+            exe_dir.join("engine.lock.json"),
+            serde_json::to_vec(&lock).unwrap(),
+        )
+        .unwrap();
+
+        let info_path = exe_dir.join("data").join("engine-info.json");
+        let info = EngineInfo {
+            schema: ENGINE_INFO_SCHEMA,
+            app_version: APP_VERSION.to_string(),
+            menu_lang: menu_lang_code(Lang::En).to_string(),
+            exe_path: exe_path.to_string_lossy().into_owned(),
+            registered_extensions: all_supported_extensions(),
+            first_launch_pending: false,
+            capabilities_ok: true,
+            ffmpeg_version: "ffmpeg version 9.1-test".into(),
+            verified_at: "2026-01-01T00:00:00".into(),
+            files: cached_files,
+            external_ffmpeg: Some(ExternalFfmpeg {
+                path: r"C:\tools\ffmpeg.exe".into(),
+                version: "ffmpeg version 9.1".into(),
+            }),
+        };
+        let fs = WinFs::new();
+        write_engine_info(&fs, &info_path, &info).unwrap();
+        let before = std::fs::read(&info_path).unwrap();
+
+        let reg = RegisteredRegistry {
+            dll: exe_dir
+                .join("MediaConverterShell.dll")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let api = CountingProcess(AtomicUsize::new(0));
+        let notified = AtomicUsize::new(0);
+        let notify = || {
+            notified.fetch_add(1, Ordering::SeqCst);
+        };
+        let deps = ServiceDeps {
+            reg: &reg,
+            fs: &fs,
+            api: &api,
+            path_env: None,
+            notify: &notify,
+        };
+        let setup = verify_engine_for_conversion(Lang::En, &exe_path, &info_path, &deps).unwrap();
+        assert_eq!(setup.ffmpeg, ffmpeg);
+        assert_eq!(setup.ffprobe, ffprobe);
+        assert_eq!(api.0.load(Ordering::SeqCst), 0);
+        assert_eq!(notified.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&info_path).unwrap(), before);
+        let after = read_engine_info(&info_path).unwrap();
+        assert_eq!(after, info);
     }
 }
