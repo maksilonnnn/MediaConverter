@@ -10,6 +10,7 @@ use mc_core::queue::{
     exit_code_for, BatchSummary, FileFailure, JobStage, ProgressSnapshot, QueueEvent,
 };
 use mc_core::runner::CancelFlag;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -90,7 +91,10 @@ pub struct ProgressState {
     snapshot: Option<ProgressSnapshot>,
     current_source: Option<String>,
     current_job: Option<(usize, usize)>,
-    extracting: bool,
+    /// Job numbers started but not yet finished (parallel batches can have several).
+    active_jobs: BTreeSet<usize>,
+    /// Jobs currently in the subtitle-extraction stage.
+    extracting_jobs: BTreeSet<usize>,
     merged: Option<BatchSummary>,
     close_after_finish: bool,
     show_close_confirm: bool,
@@ -115,7 +119,8 @@ impl ProgressState {
             snapshot: None,
             current_source: None,
             current_job: None,
-            extracting: false,
+            active_jobs: BTreeSet::new(),
+            extracting_jobs: BTreeSet::new(),
             merged: None,
             close_after_finish: false,
             show_close_confirm: false,
@@ -175,7 +180,8 @@ impl ProgressState {
         self.snapshot = None;
         self.current_source = None;
         self.current_job = None;
-        self.extracting = false;
+        self.active_jobs.clear();
+        self.extracting_jobs.clear();
         let retry = self.retry.clone();
         self.spawn(ctx, move |cancel, tx| retry(paths, cancel, tx));
     }
@@ -196,6 +202,7 @@ impl ProgressState {
                             self.total_files = total_files;
                         }
                         self.total_jobs = total_jobs;
+                        self.active_jobs.clear();
                     }
                     QueueEvent::JobStarted {
                         job_number,
@@ -205,19 +212,28 @@ impl ProgressState {
                     } => {
                         self.current_job = Some((job_number, total_jobs));
                         self.current_source = Some(source_name);
+                        self.active_jobs.insert(job_number);
+                        self.extracting_jobs.remove(&job_number);
                         self.preparing = None;
-                        self.extracting = false;
                     }
                     QueueEvent::Progress(snapshot) => {
                         self.current_job = Some((snapshot.job_number, snapshot.total_jobs));
                         self.current_source = Some(snapshot.source_name.clone());
+                        self.active_jobs.insert(snapshot.job_number);
                         self.snapshot = Some(snapshot);
                     }
-                    QueueEvent::Stage { stage, .. } => {
-                        self.extracting = stage == JobStage::ExtractingSubtitles;
+                    QueueEvent::Stage {
+                        job_number, stage, ..
+                    } => {
+                        if stage == JobStage::ExtractingSubtitles {
+                            self.extracting_jobs.insert(job_number);
+                        } else {
+                            self.extracting_jobs.remove(&job_number);
+                        }
                     }
-                    QueueEvent::JobFinished { .. } => {
-                        self.extracting = false;
+                    QueueEvent::JobFinished { job_number, .. } => {
+                        self.active_jobs.remove(&job_number);
+                        self.extracting_jobs.remove(&job_number);
                     }
                     QueueEvent::FileFailed { .. } | QueueEvent::BatchFinished(_) => {}
                 },
@@ -232,9 +248,10 @@ impl ProgressState {
                     }
                     self.preparing = None;
                     self.snapshot = None;
-                    self.extracting = false;
+                    self.extracting_jobs.clear();
                     self.current_source = None;
                     self.current_job = None;
+                    self.active_jobs.clear();
                 }
             }
         }
@@ -244,7 +261,7 @@ impl ProgressState {
         let lang = self.lang;
         ui.add_space(8.0);
 
-        if self.extracting {
+        if !self.extracting_jobs.is_empty() {
             ui.label(egui::RichText::new(tr(lang, "progress.stage.extracting_subs")).strong());
         } else if let Some(snap) = &self.snapshot {
             let name = self
@@ -258,6 +275,16 @@ impl ProgressState {
                 "progress.current_job",
                 &[("cur", &job_no.to_string()), ("total", &jobs_total.to_string())],
             ));
+            if self.active_jobs.len() > 1 {
+                ui.label(trf(
+                    lang,
+                    "progress.active_jobs",
+                    &[
+                        ("active", &self.active_jobs.len().to_string()),
+                        ("total", &self.total_jobs.to_string()),
+                    ],
+                ));
+            }
 
             let overall = (snap.overall_percent / 100.0).clamp(0.0, 1.0) as f32;
             ui.add(egui::ProgressBar::new(overall).desired_width(380.0));
@@ -482,6 +509,7 @@ impl Drop for ProgressState {
 mod tests {
     use super::*;
     use mc_core::error::FailureKind;
+    use mc_core::queue::JobOutcome;
 
     fn base(total_files: usize, ok: usize, failures: Vec<FileFailure>) -> BatchSummary {
         let failed_jobs = failures.len();
@@ -541,5 +569,119 @@ mod tests {
         assert_eq!(s.exit_code, 1);
         assert_eq!(s.total_files, 4);
         assert_eq!(s.failures.len(), 1);
+    }
+
+    fn snapshot_for(
+        job_number: usize,
+        total_jobs: usize,
+        percent: Option<f64>,
+        overall_percent: f64,
+    ) -> ProgressSnapshot {
+        ProgressSnapshot {
+            job_number,
+            total_jobs,
+            done_files: 0,
+            total_files: total_jobs,
+            source_index: job_number - 1,
+            source: PathBuf::from(format!(r"C:\d\pic{job_number}.png")),
+            source_name: format!("pic{job_number}.png"),
+            duration_ms: Some(1000),
+            elapsed_ms: 100,
+            processed_ms: 500,
+            percent,
+            overall_percent,
+            indeterminate: percent.is_none(),
+        }
+    }
+
+    #[test]
+    fn progress_tracks_parallel_active_jobs_and_extraction_stage() {
+        let ctx = egui::Context::default();
+        let runner = ProgressRunner {
+            total_files: 3,
+            run: Box::new(|_, _| panic_summary(3)),
+            retry: Arc::new(|_, _, _| panic_summary(3)),
+            open_folder: Arc::new(|_| false),
+        };
+        let mut state = ProgressState::new(runner, Lang::En, &ctx);
+        let (tx, rx) = mpsc::channel();
+        state.rx = Some(rx);
+        tx.send(ProgressEvent::Queue(QueueEvent::BatchStarted {
+            total_files: 3,
+            total_jobs: 3,
+        }))
+        .unwrap();
+        for n in 1..=3 {
+            tx.send(ProgressEvent::Queue(QueueEvent::JobStarted {
+                job_number: n,
+                total_jobs: 3,
+                source_index: n - 1,
+                source: PathBuf::from(format!(r"C:\d\pic{n}.png")),
+                source_name: format!("pic{n}.png"),
+                duration_ms: Some(1000),
+            }))
+            .unwrap();
+        }
+        tx.send(ProgressEvent::Queue(QueueEvent::Progress(snapshot_for(
+            1,
+            3,
+            Some(50.0),
+            20.0,
+        ))))
+        .unwrap();
+        tx.send(ProgressEvent::Queue(QueueEvent::Progress(snapshot_for(
+            3,
+            3,
+            Some(25.0),
+            30.0,
+        ))))
+        .unwrap();
+        state.poll_events();
+        assert_eq!(state.active_jobs.len(), 3);
+        assert!(state.active_jobs.contains(&1));
+        assert!(state.active_jobs.contains(&2));
+        assert!(state.active_jobs.contains(&3));
+        let snap = state.snapshot.as_ref().unwrap();
+        assert_eq!(snap.job_number, 3);
+        assert_eq!(snap.overall_percent, 30.0);
+
+        tx.send(ProgressEvent::Queue(QueueEvent::JobFinished {
+            job_number: 1,
+            source_index: 0,
+            source: PathBuf::from(r"C:\d\pic1.png"),
+            outcome: JobOutcome::Success {
+                outputs: vec![],
+                warnings: vec![],
+            },
+        }))
+        .unwrap();
+        tx.send(ProgressEvent::Queue(QueueEvent::Stage {
+            job_number: 2,
+            source: PathBuf::from(r"C:\d\pic2.mp4"),
+            stage: JobStage::ExtractingSubtitles,
+        }))
+        .unwrap();
+        state.poll_events();
+        assert_eq!(state.active_jobs.len(), 2);
+        assert!(state.extracting_jobs.contains(&2));
+
+        tx.send(ProgressEvent::Queue(QueueEvent::JobFinished {
+            job_number: 2,
+            source_index: 1,
+            source: PathBuf::from(r"C:\d\pic2.mp4"),
+            outcome: JobOutcome::Cancelled,
+        }))
+        .unwrap();
+        state.poll_events();
+        assert_eq!(state.active_jobs.len(), 1);
+        assert!(state.extracting_jobs.is_empty());
+
+        tx.send(ProgressEvent::Finished(base(3, 2, vec![])))
+            .unwrap();
+        state.poll_events();
+        assert!(state.active_jobs.is_empty());
+        assert!(state.extracting_jobs.is_empty());
+        assert!(state.snapshot.is_none());
+        assert!(state.merged.is_some());
     }
 }

@@ -137,46 +137,94 @@ pub fn compute_weights(durations_ms: &[Option<u64>]) -> Vec<u64> {
         .collect()
 }
 
-/// Aggregates batch progress from job weights and the current job's media position.
+/// Aggregates batch progress from job weights and the media position of any
+/// number of concurrently active jobs. `overall_fraction` sums finished job
+/// weights plus the partial fractions of all active (not yet finished) jobs.
 #[derive(Debug, Clone)]
 pub struct ProgressAggregator {
     weights: Vec<u64>,
     total_weight: u64,
     done: Vec<bool>,
+    active: Vec<bool>,
+    fractions: Vec<f64>,
+    /// Last index selected through the single-job compatibility helpers.
     current_index: Option<usize>,
-    current_fraction: f64,
 }
 
 impl ProgressAggregator {
     pub fn new(weights: Vec<u64>) -> Self {
         let weights: Vec<u64> = weights.into_iter().map(|w| w.max(1)).collect();
         let total_weight = weights.iter().sum();
-        let done = vec![false; weights.len()];
-        ProgressAggregator { weights, total_weight, done, current_index: None, current_fraction: 0.0 }
+        let len = weights.len();
+        ProgressAggregator {
+            weights,
+            total_weight,
+            done: vec![false; len],
+            active: vec![false; len],
+            fractions: vec![0.0; len],
+            current_index: None,
+        }
     }
 
+    /// Marks job `index` as started/active for parallel batches.
+    pub fn set_active(&mut self, index: usize) {
+        if let Some(active) = self.active.get_mut(index) {
+            *active = true;
+        }
+        if let Some(fraction) = self.fractions.get_mut(index) {
+            *fraction = 0.0;
+        }
+    }
+
+    /// Updates progress of a specific active job. `position_us` is processed
+    /// media time; `duration_ms` the job's total duration (`None` = unknown).
+    pub fn update_job(&mut self, index: usize, position_us: Option<u64>, duration_ms: Option<u64>) {
+        let fraction = match (position_us, duration_ms) {
+            (Some(pos), Some(dur)) if dur > 0 => {
+                (pos as f64 / (dur as f64 * 1000.0)).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        };
+        if let Some(current) = self.fractions.get_mut(index) {
+            *current = fraction;
+        }
+    }
+
+    /// Marks a specific job as finished (counts its full weight once).
+    pub fn finish_job(&mut self, index: usize) {
+        if let Some(done) = self.done.get_mut(index) {
+            *done = true;
+        }
+        if let Some(active) = self.active.get_mut(index) {
+            *active = false;
+        }
+        if let Some(fraction) = self.fractions.get_mut(index) {
+            *fraction = 0.0;
+        }
+        if self.current_index == Some(index) {
+            self.current_index = None;
+        }
+    }
+
+    /// Single-job compatibility helper: marks `index` as the current active job.
     pub fn set_current(&mut self, index: usize) {
+        self.set_active(index);
         self.current_index = Some(index);
-        self.current_fraction = 0.0;
     }
 
     /// Updates progress of the current job. `position_us` is processed media time;
     /// `duration_ms` the job's total duration (`None` = unknown, indeterminate).
     pub fn update_current(&mut self, position_us: Option<u64>, duration_ms: Option<u64>) {
-        self.current_fraction = match (position_us, duration_ms) {
-            (Some(pos), Some(dur)) if dur > 0 => (pos as f64 / (dur as f64 * 1000.0)).clamp(0.0, 1.0),
-            _ => 0.0,
-        };
+        if let Some(index) = self.current_index {
+            self.update_job(index, position_us, duration_ms);
+        }
     }
 
     /// Marks the current job as finished (adds its full weight once).
     pub fn finish_current(&mut self) {
-        if let Some(i) = self.current_index.take() {
-            if let Some(done) = self.done.get_mut(i) {
-                *done = true;
-            }
+        if let Some(index) = self.current_index.take() {
+            self.finish_job(index);
         }
-        self.current_fraction = 0.0;
     }
 
     /// Overall fraction in `0.0..=1.0`.
@@ -188,16 +236,19 @@ impl ProgressAggregator {
             .weights
             .iter()
             .zip(self.done.iter())
-            .filter(|(_, d)| **d)
-            .map(|(w, _)| *w)
+            .filter(|(_, done)| **done)
+            .map(|(weight, _)| *weight)
             .sum();
-        let cur = self
-            .current_index
-            .filter(|i| !self.done.get(*i).copied().unwrap_or(true))
-            .and_then(|i| self.weights.get(i))
-            .map(|w| *w as f64 * self.current_fraction)
-            .unwrap_or(0.0);
-        ((finished as f64 + cur) / self.total_weight as f64).clamp(0.0, 1.0)
+        let active: f64 = self
+            .weights
+            .iter()
+            .zip(self.done.iter())
+            .zip(self.active.iter())
+            .zip(self.fractions.iter())
+            .filter(|(((_, done), active), _)| !**done && **active)
+            .map(|(((weight, _), _), fraction)| *weight as f64 * fraction.clamp(0.0, 1.0))
+            .sum();
+        ((finished as f64 + active) / self.total_weight as f64).clamp(0.0, 1.0)
     }
 }
 
@@ -328,6 +379,30 @@ progress=continue
         unknown.set_current(1);
         unknown.update_current(Some(1_500_000), None);
         assert_eq!(unknown.overall_fraction(), 0.0);
+    }
+
+    #[test]
+    fn aggregator_tracks_multiple_active_jobs() {
+        let mut agg = ProgressAggregator::new(vec![1000, 2000, 1000]);
+        agg.set_active(0);
+        agg.set_active(1);
+        agg.update_job(0, Some(500_000), Some(1000));
+        agg.update_job(1, Some(1_000_000), Some(2000));
+        // 0.5*1000 + 0.5*2000 = 1500 of 4000.
+        assert!((agg.overall_fraction() - 0.375).abs() < 1e-9);
+        agg.finish_job(0);
+        // Job 0 is fully counted (1000), job 1 remains half (1000).
+        assert!((agg.overall_fraction() - 0.5).abs() < 1e-9);
+        agg.set_active(2);
+        agg.update_job(2, Some(1_000_000), Some(1000));
+        assert!((agg.overall_fraction() - 0.75).abs() < 1e-9);
+        agg.finish_job(1);
+        agg.finish_job(2);
+        assert_eq!(agg.overall_fraction(), 1.0);
+        // Updates for a finished job never push overall progress past 100%.
+        agg.set_active(1);
+        agg.update_job(1, Some(2_000_000), Some(2000));
+        assert_eq!(agg.overall_fraction(), 1.0);
     }
 
     #[test]

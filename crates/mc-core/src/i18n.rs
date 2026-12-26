@@ -195,6 +195,7 @@ pub static CATALOG: &[Entry] = &[
     e!("progress.overall", "Готово файлов: {done} из {total}", "Files done: {done} of {total}"),
     e!("progress.current_file", "Текущий файл: {name}", "Current file: {name}"),
     e!("progress.current_job", "Задание {cur} из {total}", "Job {cur} of {total}"),
+    e!("progress.active_jobs", "Активных заданий: {active} из {total}", "Active jobs: {active} of {total}"),
     e!("progress.unknown_duration", "Обработано: {time}", "Processed: {time}"),
     e!("progress.preparing_file", "Подготовка: {name}", "Preparing: {name}"),
     e!("progress.cancelling", "Отмена…", "Cancelling…"),
