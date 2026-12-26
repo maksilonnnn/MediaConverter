@@ -288,6 +288,7 @@ pub fn run_batch(
 ) -> BatchSummary {
     let total_files = plan.total_files();
     let total_jobs = plan.jobs.len();
+    let batch_start = Instant::now();
     let mut remaining: Vec<usize> = vec![0; total_files];
     for job in &plan.jobs {
         if let Some(r) = remaining.get_mut(job.source_index) {
@@ -436,6 +437,7 @@ pub fn run_batch(
         summary.cancelled,
         summary.exit_code
     );
+    log::info!("batch took {} ms", batch_start.elapsed().as_millis());
     emit(QueueEvent::BatchFinished(summary.clone()));
     summary
 }
