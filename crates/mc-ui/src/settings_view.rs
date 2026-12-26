@@ -627,10 +627,17 @@ mod tests {
         }
     }
 
-    fn assert_action_buttons_visible(size: [f32; 2]) {
-        let (init, _) = make_init(Lang::Ru, vec![TargetFormat::Mp4, TargetFormat::Mkv], vec![]);
-        let mut state = SettingsState::new(init);
-        let output = render_settings(&mut state, size);
+    fn collect_output_texts(output: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            let mut items = Vec::new();
+            collect_texts(&clipped.shape, clipped.clip_rect, &mut items);
+            texts.extend(items.into_iter().map(|(text, _, _)| text));
+        }
+        texts
+    }
+
+    fn assert_buttons_visible_in_output(output: &egui::FullOutput, size: [f32; 2]) {
         let mut texts = Vec::new();
         for clipped in &output.shapes {
             collect_texts(&clipped.shape, clipped.clip_rect, &mut texts);
@@ -655,6 +662,13 @@ mod tests {
         }
     }
 
+    fn assert_action_buttons_visible(size: [f32; 2]) {
+        let (init, _) = make_init(Lang::Ru, vec![TargetFormat::Mp4, TargetFormat::Mkv], vec![]);
+        let mut state = SettingsState::new(init);
+        let output = render_settings(&mut state, size);
+        assert_buttons_visible_in_output(&output, size);
+    }
+
     #[test]
     fn action_buttons_are_visible_inside_default_window() {
         assert_action_buttons_visible([580.0, 700.0]);
@@ -663,5 +677,172 @@ mod tests {
     #[test]
     fn action_buttons_are_visible_at_minimum_window_size() {
         assert_action_buttons_visible([420.0, 300.0]);
+    }
+
+    #[test]
+    fn large_batch_warning_is_rendered_and_footer_stays_visible() {
+        let warning_for = |n: usize| {
+            trf(
+                Lang::Ru,
+                "settings.large_batch",
+                &[
+                    ("n", &n.to_string()),
+                    (
+                        "files_word",
+                        tr_plural(Lang::Ru, "plural.files", n as u64),
+                    ),
+                ],
+            )
+        };
+        for size in [[580.0, 700.0], [420.0, 300.0]] {
+            let make_batch = |count: usize| {
+                let (mut init, _) =
+                    make_init(Lang::Ru, vec![TargetFormat::Mp4, TargetFormat::Mkv], vec![]);
+                init.files = (1..=count)
+                    .map(|i| PathBuf::from(format!(r"C:\d\clip{i:02}.mp4")))
+                    .collect();
+                SettingsState::new(init)
+            };
+
+            let mut at_threshold = make_batch(20);
+            let output = render_settings(&mut at_threshold, size);
+            assert_buttons_visible_in_output(&output, size);
+            let texts = collect_output_texts(&output);
+            assert!(
+                texts.iter().any(|t| t == "Файлов в пакете: 20"),
+                "missing file count at {size:?}: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t == &warning_for(20)),
+                "large-batch warning must not appear for 20 files at {size:?}"
+            );
+
+            let mut over_threshold = make_batch(21);
+            let output = render_settings(&mut over_threshold, size);
+            assert_buttons_visible_in_output(&output, size);
+            let texts = collect_output_texts(&output);
+            let warning = warning_for(21);
+            assert!(
+                texts.iter().any(|t| t == &warning),
+                "missing large-batch warning {warning:?} at {size:?}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gif_section_is_rendered_and_footer_stays_visible() {
+        for size in [[580.0, 700.0], [420.0, 300.0]] {
+            let (init, _) = make_init(Lang::Ru, vec![TargetFormat::Gif], vec![]);
+            let mut state = SettingsState::new(init);
+            let output = render_settings(&mut state, size);
+            assert_buttons_visible_in_output(&output, size);
+            let texts = collect_output_texts(&output);
+            let heading = tr(Lang::Ru, "settings.gif");
+            let width_label = tr(Lang::Ru, "settings.gif_width");
+            let fps_label = tr(Lang::Ru, "settings.gif_fps");
+            let defaults = trf(
+                Lang::Ru,
+                "settings.gif_defaults",
+                &[
+                    ("quality", tr(Lang::Ru, Quality::Medium.i18n_key())),
+                    ("w", "480"),
+                    ("fps", "15"),
+                ],
+            );
+            for expected in [heading, width_label, fps_label] {
+                assert!(
+                    texts.iter().any(|t| t == expected),
+                    "missing GIF label {expected:?} at {size:?}: {texts:?}"
+                );
+            }
+            assert!(
+                texts.iter().any(|t| t == &defaults),
+                "missing GIF defaults {defaults:?} at {size:?}: {texts:?}"
+            );
+        }
+    }
+
+    fn track_choice(
+        number: u32,
+        available_in_all: bool,
+        language: Option<&str>,
+    ) -> TrackChoiceInfo {
+        TrackChoiceInfo {
+            number,
+            available_in_all,
+            sample: mc_core::plan::TrackSample {
+                language: language.map(str::to_string),
+                title: Some(format!("Title {number}")),
+                codec: "aac".into(),
+                channels: Some(2),
+            },
+        }
+    }
+
+    #[test]
+    fn audio_track_section_is_rendered_and_footer_stays_visible() {
+        for size in [[580.0, 700.0], [420.0, 300.0]] {
+            let tracks = vec![
+                track_choice(1, true, Some("rus")),
+                track_choice(2, false, None),
+            ];
+            let (init, _) = make_init(Lang::Ru, vec![TargetFormat::Mp3], tracks);
+            let mut state = SettingsState::new(init);
+            let output = render_settings(&mut state, size);
+            assert_buttons_visible_in_output(&output, size);
+            let texts = collect_output_texts(&output);
+            let heading = tr(Lang::Ru, "settings.audio_section");
+            let all = tr(Lang::Ru, "settings.audio_all");
+            for expected in [heading, all] {
+                assert!(
+                    texts.iter().any(|t| t == expected),
+                    "missing audio label {expected:?} at {size:?}: {texts:?}"
+                );
+            }
+            if size[1] < 600.0 {
+                // At the minimum window size the scroll area clips lower tracks;
+                // the footer must still be visible (checked above).
+                continue;
+            }
+            let unavailable = trf(Lang::Ru, "settings.audio_unavailable", &[("n", "2")]);
+            assert!(
+                texts.iter().any(|t| t == &unavailable),
+                "missing unavailable-track note {unavailable:?} at {size:?}: {texts:?}"
+            );
+            let track1 = format!(
+                "{} — {}",
+                trf(Lang::Ru, "settings.audio_track_n", &[("n", "1")]),
+                trf(
+                    Lang::Ru,
+                    "settings.track_line",
+                    &[
+                        ("lang", "rus"),
+                        ("title", "Title 1"),
+                        ("codec", "aac"),
+                        ("channels", "2"),
+                    ],
+                )
+            );
+            let track2 = format!(
+                "{} — {}",
+                trf(Lang::Ru, "settings.audio_track_n", &[("n", "2")]),
+                trf(
+                    Lang::Ru,
+                    "settings.track_line",
+                    &[
+                        ("lang", tr(Lang::Ru, "settings.track_no_lang")),
+                        ("title", "Title 2"),
+                        ("codec", "aac"),
+                        ("channels", "2"),
+                    ],
+                )
+            );
+            for expected in [&track1, &track2] {
+                assert!(
+                    texts.iter().any(|t| t == expected),
+                    "missing track line {expected:?} at {size:?}: {texts:?}"
+                );
+            }
+        }
     }
 }
