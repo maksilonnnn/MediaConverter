@@ -9,6 +9,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Maximum time one `ffprobe` invocation may run before it is killed by the watchdog.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Result of probing one file: [`MediaInfo`] or a short failure classification.
 pub type ProbeResult = Result<MediaInfo, crate::error::FailureKind>;
 
@@ -187,6 +190,8 @@ pub enum ProbeError {
     /// Output was not valid ffprobe JSON or contained no usable format.
     Parse(String),
     Cancelled,
+    /// The probe exceeded its timeout and the process was killed.
+    Timeout,
 }
 
 impl std::fmt::Display for ProbeError {
@@ -198,6 +203,7 @@ impl std::fmt::Display for ProbeError {
             }
             ProbeError::Parse(msg) => write!(f, "invalid ffprobe output: {msg}"),
             ProbeError::Cancelled => write!(f, "ffprobe cancelled"),
+            ProbeError::Timeout => write!(f, "ffprobe timed out"),
         }
     }
 }
@@ -218,7 +224,8 @@ pub fn ffprobe_args(src: &Path) -> Vec<OsString> {
     ]
 }
 
-/// Runs ffprobe on `src` and parses the result. No automatic timeout: cancellation is cooperative.
+/// Runs ffprobe on `src` and parses the result. The process is killed after
+/// [`PROBE_TIMEOUT`] or when `cancel` is set.
 pub fn probe_file(
     api: &dyn ProcessApi,
     ffprobe: &Path,
@@ -226,15 +233,7 @@ pub fn probe_file(
     cwd: Option<&Path>,
     cancel: &CancelFlag,
 ) -> Result<MediaInfo, ProbeError> {
-    let args = ffprobe_args(src);
-    let outcome = run_capture(api, ffprobe, &args, cwd, cancel, None).map_err(ProbeError::Run)?;
-    if outcome.cancelled {
-        return Err(ProbeError::Cancelled);
-    }
-    parse_probe_outcome(&outcome).map_err(|e| match e {
-        ParseOrExit::Exit(code, stderr) => ProbeError::Exit { code, stderr },
-        ParseOrExit::Parse(msg) => ProbeError::Parse(msg),
-    })
+    probe_file_with_timeout(api, ffprobe, src, cwd, cancel, PROBE_TIMEOUT)
 }
 
 enum ParseOrExit {
@@ -253,7 +252,7 @@ fn parse_probe_outcome(outcome: &CaptureOutcome) -> Result<MediaInfo, ParseOrExi
 pub fn probe_error_kind(err: &ProbeError) -> crate::error::FailureKind {
     match err {
         ProbeError::Cancelled => crate::error::FailureKind::Cancelled,
-        ProbeError::Run(_) => crate::error::FailureKind::ProbeFailed,
+        ProbeError::Run(_) | ProbeError::Timeout => crate::error::FailureKind::ProbeFailed,
         ProbeError::Parse(_) => crate::error::FailureKind::Unreadable,
         ProbeError::Exit { stderr, .. } => {
             let lower = stderr.to_ascii_lowercase();
@@ -456,7 +455,7 @@ pub fn format_probe_error(err: &ProbeError) -> String {
     err.to_string()
 }
 
-/// Optional per-probe timeout used by tests; production probing has none.
+/// Runs ffprobe with an explicit timeout (production probing uses [`PROBE_TIMEOUT`]).
 pub fn probe_file_with_timeout(
     api: &dyn ProcessApi,
     ffprobe: &Path,
@@ -471,7 +470,7 @@ pub fn probe_file_with_timeout(
         return Err(ProbeError::Cancelled);
     }
     if outcome.timed_out {
-        return Err(ProbeError::Exit { code: None, stderr: "ffprobe timed out".to_string() });
+        return Err(ProbeError::Timeout);
     }
     parse_probe_outcome(&outcome).map_err(|e| match e {
         ParseOrExit::Exit(code, stderr) => ProbeError::Exit { code, stderr },
@@ -592,6 +591,95 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info.duration_ms, Some(4250));
+    }
+
+    use crate::runner::{ChildProcess, KillHandle, ProcessApi};
+    use std::io;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct BlockingChild {
+        state: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    struct BlockingKill {
+        state: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl KillHandle for BlockingKill {
+        fn kill(&self) {
+            let (lock, cv) = &*self.state;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+
+    impl ChildProcess for BlockingChild {
+        fn take_stdout(&mut self) -> Option<Box<dyn io::Read + Send>> {
+            None
+        }
+        fn take_stderr(&mut self) -> Option<Box<dyn io::Read + Send>> {
+            None
+        }
+        fn kill_handle(&self) -> Arc<dyn KillHandle> {
+            Arc::new(BlockingKill {
+                state: self.state.clone(),
+            })
+        }
+        fn wait(&mut self) -> io::Result<i64> {
+            let (lock, cv) = &*self.state;
+            let mut killed = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !*killed && std::time::Instant::now() < deadline {
+                let (g, _) = cv.wait_timeout(killed, Duration::from_millis(20)).unwrap();
+                killed = g;
+            }
+            Ok(if *killed { 1 } else { 0 })
+        }
+    }
+
+    struct BlockingProbe {
+        spawned: Mutex<usize>,
+        state: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl ProcessApi for BlockingProbe {
+        fn spawn(
+            &self,
+            _program: &Path,
+            _args: &[OsString],
+            _cwd: Option<&Path>,
+        ) -> io::Result<Box<dyn ChildProcess>> {
+            *self.spawned.lock().unwrap() += 1;
+            Ok(Box::new(BlockingChild {
+                state: self.state.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn hanging_ffprobe_is_killed_after_timeout() {
+        let api = BlockingProbe {
+            spawned: Mutex::new(0),
+            state: Arc::new((Mutex::new(false), Condvar::new())),
+        };
+        let cancel = CancelFlag::new();
+        let start = std::time::Instant::now();
+        let err = probe_file_with_timeout(
+            &api,
+            Path::new(r"C:\app\engine\ffprobe.exe"),
+            Path::new(r"C:\in\clip.mp4"),
+            None,
+            &cancel,
+            Duration::from_millis(60),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ProbeError::Timeout), "{err:?}");
+        assert_eq!(err.to_string(), "ffprobe timed out");
+        assert_eq!(probe_error_kind(&err), crate::error::FailureKind::ProbeFailed);
+        assert_eq!(*api.spawned.lock().unwrap(), 1);
+        assert!(*api.state.0.lock().unwrap(), "ffprobe must be killed on timeout");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(PROBE_TIMEOUT, Duration::from_secs(30));
     }
 
     #[test]
