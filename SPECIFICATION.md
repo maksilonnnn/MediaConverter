@@ -206,9 +206,9 @@ MediaConverter — небольшая утилита для Windows, котор�
 
 | Целевой формат | Низкое | Среднее (по умолчанию) | Высокое | Примечание |
 |---|---|---|---|---|
-| MP4, MKV (видео) | x264 CRF 28 | x264 CRF 23 | x264 CRF 18 | `-preset medium`, 8-бит `yuv420p` |
+| MP4, MKV (видео) | x264 CRF 28, `-preset veryfast` | x264 CRF 23, `-preset medium` | x264 CRF 18, `-preset slow` | пресет зависит от уровня качества; 8-бит `yuv420p` |
 | MP4, MKV (звук) | AAC 128 kbps | AAC 192 kbps | AAC 256 kbps | все аудиодорожки |
-| WEBM (видео) | VP9 CRF 40 | VP9 CRF 32 | VP9 CRF 24 | `-b:v 0`, `-row-mt 1`, `-deadline good`, `-cpu-used 2` |
+| WEBM (видео) | VP9 CRF 40, `-cpu-used 5` | VP9 CRF 32, `-cpu-used 2` | VP9 CRF 24, `-cpu-used 1` | `-b:v 0`, `-row-mt 1`, `-deadline good`; `-cpu-used` зависит от уровня качества |
 | WEBM (звук) | Opus 96 kbps | Opus 128 kbps | Opus 192 kbps | 48 кГц, все аудиодорожки |
 | AVI (видео) | MPEG-4 `-q:v 8` | MPEG-4 `-q:v 5` | MPEG-4 `-q:v 2` | `-vtag XVID` не ставится; совместимый MPEG-4 |
 | AVI (звук) | MP3 128 kbps | MP3 192 kbps | MP3 320 kbps | все аудиодорожки |
@@ -219,7 +219,7 @@ MediaConverter — небольшая утилита для Windows, котор�
 | M4A (AAC) | AAC 128 kbps | AAC 192 kbps | AAC 256 kbps | `-f ipod`, `+faststart` |
 | OGG (Vorbis) | `-q:a 3` | `-q:a 5` | `-q:a 8` | `libvorbis` |
 | JPG | `-q:v 8` | `-q:v 5` | `-q:v 2` | меньшее значение `q:v` — лучше качество |
-| PNG | `-compression_level 3` | `-compression_level 6` | `-compression_level 9` | без потерь; меняются только скорость и размер |
+| PNG | `-compression_level 3` | `-compression_level 6` | `-compression_level 7` | без потерь; меняются только скорость и размер |
 | WEBP | `-quality 60` | `-quality 80` | `-quality 92` | lossy; прозрачность сохраняется |
 | BMP | `bgr24` | `bgr24` | `bgr24` | без потерь, уровень качества не влияет |
 
@@ -233,13 +233,13 @@ MediaConverter — небольшая утилита для Windows, котор�
 ffmpeg -nostdin -hide_banner -y -loglevel warning -progress pipe:1 -nostats -i "<src>" <аргументы> -f <muxer> "<temp.part>"
 ```
 
-где `<temp.part>` — временный файл в папке назначения (§2.5). Значения `<crf>`, `<abr>`, `<q>`, `<lvl>` и т. п. берутся из таблицы §3.3. `-map_metadata 0` присутствует во всех шаблонах, если не указано иное. `-dn` отбрасывает data-потоки; вложения (attachments) не переносятся.
+где `<temp.part>` — временный файл в папке назначения (§2.5). Значения `<crf>`, `<abr>`, `<q>`, `<lvl>`, `<preset>` и `<cpu-used>` берутся из таблицы §3.3. `-map_metadata 0` присутствует во всех шаблонах, если не указано иное. `-dn` отбрасывает data-потоки; вложения (attachments) не переносятся.
 
 | Цель | Аргументы (кроме общих) | Muxer (`-f`) |
 |---|---|---|
-| **MP4** | `-map 0:v:0 -map 0:a? -map_chapters 0 -c:v libx264 -preset medium -crf <crf> -pix_fmt yuv420p -c:a aac -b:a <abr> -sn -dn -movflags +faststart` (субтитры в контейнер не встраиваются; текстовые — в сайдкар, см. ниже) | `mp4` |
-| **MKV** | `-map 0:v:0 -map 0:a? -map 0:s? -map_chapters 0 -c:v libx264 -preset medium -crf <crf> -pix_fmt yuv420p -c:a aac -b:a <abr> -c:s copy -dn` (субтитры встраиваются; сайдкар не создаётся) | `matroska` |
-| **WEBM** | `-map 0:v:0 -map 0:a? -map_chapters -1 -c:v libvpx-vp9 -crf <crf> -b:v 0 -row-mt 1 -deadline good -cpu-used 2 -pix_fmt yuv420p -c:a libopus -b:a <abr> -ar 48000 -sn -dn` | `webm` |
+| **MP4** | `-map 0:v:0 -map 0:a? -map_chapters 0 -c:v libx264 -preset <preset> -crf <crf> -pix_fmt yuv420p -c:a aac -b:a <abr> -sn -dn -movflags +faststart` (субтитры в контейнер не встраиваются; текстовые — в сайдкар, см. ниже) | `mp4` |
+| **MKV** | `-map 0:v:0 -map 0:a? -map 0:s? -map_chapters 0 -c:v libx264 -preset <preset> -crf <crf> -pix_fmt yuv420p -c:a aac -b:a <abr> -c:s copy -dn` (субтитры встраиваются; сайдкар не создаётся) | `matroska` |
+| **WEBM** | `-map 0:v:0 -map 0:a? -map_chapters -1 -c:v libvpx-vp9 -crf <crf> -b:v 0 -row-mt 1 -deadline good -cpu-used <cpu-used> -pix_fmt yuv420p -c:a libopus -b:a <abr> -ar 48000 -sn -dn` | `webm` |
 | **AVI** | `-map 0:v:0 -map 0:a? -map_chapters -1 -c:v mpeg4 -q:v <q> -pix_fmt yuv420p -c:a libmp3lame -b:a <abr> -sn -dn` | `avi` |
 | **GIF** | `-filter_complex "[0:v:0]fps=<fps>,scale='min(iw,<w>)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5" -an -sn -dn -map_chapters -1 -map_metadata -1 -loop 0` | `gif` |
 | **MP3** (дорожка `i`) | `-map 0:a:<i> -vn -sn -dn -map_chapters -1 -c:a libmp3lame -b:a <abr> -id3v2_version 3` | `mp3` |

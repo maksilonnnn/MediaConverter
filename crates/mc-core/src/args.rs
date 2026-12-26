@@ -87,11 +87,29 @@ pub fn jpg_q(quality: Quality) -> u32 {
     }
 }
 
+/// x264 preset mapped from the quality level so lower quality encodes faster.
+pub fn x264_preset(quality: Quality) -> &'static str {
+    match quality {
+        Quality::Low => "veryfast",
+        Quality::Medium => "medium",
+        Quality::High => "slow",
+    }
+}
+
+/// VP9 `-cpu-used` mapped from the quality level (lower = slower/better).
+pub fn vp9_cpu_used(quality: Quality) -> u32 {
+    match quality {
+        Quality::Low => 5,
+        Quality::Medium => 2,
+        Quality::High => 1,
+    }
+}
+
 pub fn png_compression(quality: Quality) -> u32 {
     match quality {
         Quality::Low => 3,
         Quality::Medium => 6,
-        Quality::High => 9,
+        Quality::High => 7,
     }
 }
 
@@ -221,9 +239,10 @@ fn build_mp4(out: &mut Vec<OsString>, job: &JobPlan) {
     let VideoQualityParams::X264 { crf, aac_kbps } = x264_params(job.quality) else { unreachable!() };
     let vf = video_filter(job.resolution);
     let crf = crf.to_string();
+    let preset = x264_preset(job.quality);
     let abr = format!("{aac_kbps}k");
     push_all(out, &["-map", "0:v:0", "-map", "0:a?", "-map_chapters", "0", "-map_metadata", "0"]);
-    push_all(out, &["-vf", &vf, "-c:v", "libx264", "-preset", "medium", "-crf", &crf, "-pix_fmt", "yuv420p"]);
+    push_all(out, &["-vf", &vf, "-c:v", "libx264", "-preset", preset, "-crf", &crf, "-pix_fmt", "yuv420p"]);
     push_all(out, &["-c:a", "aac", "-b:a", &abr, "-sn", "-dn", "-movflags", "+faststart"]);
 }
 
@@ -231,9 +250,10 @@ fn build_mkv(out: &mut Vec<OsString>, job: &JobPlan) {
     let VideoQualityParams::X264 { crf, aac_kbps } = x264_params(job.quality) else { unreachable!() };
     let vf = video_filter(job.resolution);
     let crf = crf.to_string();
+    let preset = x264_preset(job.quality);
     let abr = format!("{aac_kbps}k");
     push_all(out, &["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map_chapters", "0", "-map_metadata", "0"]);
-    push_all(out, &["-vf", &vf, "-c:v", "libx264", "-preset", "medium", "-crf", &crf, "-pix_fmt", "yuv420p"]);
+    push_all(out, &["-vf", &vf, "-c:v", "libx264", "-preset", preset, "-crf", &crf, "-pix_fmt", "yuv420p"]);
     push_all(out, &["-c:a", "aac", "-b:a", &abr, "-c:s", "copy", "-dn"]);
 }
 
@@ -241,9 +261,10 @@ fn build_webm(out: &mut Vec<OsString>, job: &JobPlan) {
     let VideoQualityParams::Vp9 { crf, opus_kbps } = vp9_params(job.quality) else { unreachable!() };
     let vf = video_filter(job.resolution);
     let crf = crf.to_string();
+    let cpu_used = vp9_cpu_used(job.quality).to_string();
     let abr = format!("{opus_kbps}k");
     push_all(out, &["-map", "0:v:0", "-map", "0:a?", "-map_chapters", "-1", "-map_metadata", "0"]);
-    push_all(out, &["-vf", &vf, "-c:v", "libvpx-vp9", "-crf", &crf, "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "2", "-pix_fmt", "yuv420p"]);
+    push_all(out, &["-vf", &vf, "-c:v", "libvpx-vp9", "-crf", &crf, "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", &cpu_used, "-pix_fmt", "yuv420p"]);
     push_all(out, &["-c:a", "libopus", "-b:a", &abr, "-ar", "48000", "-sn", "-dn"]);
 }
 
@@ -376,10 +397,10 @@ mod tests {
         expect(TargetFormat::Mp4, Quality::Medium, false, &tail);
         let j_low = job(TargetFormat::Mp4, Quality::Low);
         let s = args_strings(&j_low, &info(false)).join(" ");
-        assert!(s.contains("-crf 28") && s.contains("-b:a 128k"));
+        assert!(s.contains("-c:v libx264 -preset veryfast -crf 28") && s.contains("-b:a 128k"));
         let j_high = job(TargetFormat::Mp4, Quality::High);
         let s = args_strings(&j_high, &info(false)).join(" ");
-        assert!(s.contains("-crf 18") && s.contains("-b:a 256k"));
+        assert!(s.contains("-c:v libx264 -preset slow -crf 18") && s.contains("-b:a 256k"));
         let mut j720 = job(TargetFormat::Mp4, Quality::Medium);
         j720.resolution = ResolutionLimit::P720;
         let s = args_strings(&j720, &info(false)).join(" ");
@@ -403,6 +424,10 @@ mod tests {
             "-c:a", "aac", "-b:a", "192k", "-c:s", "copy", "-dn", "-f", "matroska",
         ];
         expect(TargetFormat::Mkv, Quality::Medium, false, &tail);
+        let low = args_strings(&job(TargetFormat::Mkv, Quality::Low), &info(false)).join(" ");
+        assert!(low.contains("-c:v libx264 -preset veryfast -crf 28"));
+        let high = args_strings(&job(TargetFormat::Mkv, Quality::High), &info(false)).join(" ");
+        assert!(high.contains("-c:v libx264 -preset slow -crf 18"));
     }
 
     #[test]
@@ -430,9 +455,20 @@ mod tests {
                 "-c:a", "libmp3lame", "-b:a", "192k", "-sn", "-dn", "-f", "avi",
             ],
         );
+        for (q, preset) in [
+            (Quality::Low, "veryfast"),
+            (Quality::Medium, "medium"),
+            (Quality::High, "slow"),
+        ] {
+            assert_eq!(x264_preset(q), preset);
+        }
+        for (q, cpu) in [(Quality::Low, "5"), (Quality::Medium, "2"), (Quality::High, "1")] {
+            assert_eq!(vp9_cpu_used(q).to_string(), cpu);
+        }
+
         // Other quality levels
-        assert!(args_strings(&job(TargetFormat::Webm, Quality::Low), &info(false)).join(" ").contains("-crf 40 -b:v 0 -row-mt 1 -deadline good -cpu-used 2 -pix_fmt yuv420p -c:a libopus -b:a 96k"));
-        assert!(args_strings(&job(TargetFormat::Webm, Quality::High), &info(false)).join(" ").contains("-crf 24 -b:v 0 -row-mt 1 -deadline good -cpu-used 2 -pix_fmt yuv420p -c:a libopus -b:a 192k"));
+        assert!(args_strings(&job(TargetFormat::Webm, Quality::Low), &info(false)).join(" ").contains("-crf 40 -b:v 0 -row-mt 1 -deadline good -cpu-used 5 -pix_fmt yuv420p -c:a libopus -b:a 96k"));
+        assert!(args_strings(&job(TargetFormat::Webm, Quality::High), &info(false)).join(" ").contains("-crf 24 -b:v 0 -row-mt 1 -deadline good -cpu-used 1 -pix_fmt yuv420p -c:a libopus -b:a 192k"));
         assert!(args_strings(&job(TargetFormat::Avi, Quality::Low), &info(false)).join(" ").contains("-c:v mpeg4 -q:v 8 -pix_fmt yuv420p -c:a libmp3lame -b:a 128k"));
         assert!(args_strings(&job(TargetFormat::Avi, Quality::High), &info(false)).join(" ").contains("-c:v mpeg4 -q:v 2 -pix_fmt yuv420p -c:a libmp3lame -b:a 320k"));
     }
@@ -556,7 +592,7 @@ mod tests {
         for (q, jq, png, webp) in [
             (Quality::Low, "8", "3", "60"),
             (Quality::Medium, "5", "6", "80"),
-            (Quality::High, "2", "9", "92"),
+            (Quality::High, "2", "7", "92"),
         ] {
             assert!(args_strings(&job(TargetFormat::Jpg, q), &info(false)).join(" ").contains(&format!("-q:v {jq} ")));
             assert!(args_strings(&job(TargetFormat::Png, q), &info(false)).join(" ").contains(&format!("-compression_level {png} ")));
